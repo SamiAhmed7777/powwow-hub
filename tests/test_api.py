@@ -1,8 +1,10 @@
 """End-to-end tests of the HTTP layer through App.handle() plus a real socket."""
 import http.client
+import io
 import json
 import re
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -92,7 +94,7 @@ class Base(unittest.TestCase):
 class TestSetupAndBootstrap(Base):
     def test_health_before_setup(self):
         data = self.ok("GET", "/api/health")
-        self.assertEqual(data, {"ok": True, "app": "Powwow Hub", "version": "1.0.0", "setup_required": True})
+        self.assertEqual(data, {"ok": True, "app": "Powwow Hub", "version": "1.0.1", "setup_required": True})
 
     def test_bootstrap_before_setup(self):
         data = self.ok("GET", "/api/bootstrap")
@@ -806,6 +808,41 @@ class TestHTTPServer(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", resp.getheader("Content-Security-Policy"))
         self.assertTrue(resp.read().strip().endswith(b"</html>"))
         conn.close()
+
+    def test_client_reset_mid_request_is_logged_quietly(self):
+        """A peer that resets while we are still reading its request line is
+        routine (flaky phones), not a fault: one log line, no traceback."""
+        buffer = io.StringIO()
+        with mock.patch.object(sys, "stderr", buffer):
+            for _ in range(3):
+                sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+                sock.sendall(b"GET /api/health HTTP/1.")  # no line end: the server keeps reading
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                sock.close()  # RST, not FIN
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and buffer.getvalue().count("went away mid-request") < 3:
+                time.sleep(0.02)
+        text = buffer.getvalue()
+        self.assertEqual(text.count("went away mid-request"), 3, text)
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("Exception occurred", text)
+        conn = self.connection()  # the server is unharmed
+        conn.request("GET", "/api/health")
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+
+    def test_unexpected_handler_fault_keeps_full_traceback(self):
+        server = serve(self.app, "127.0.0.1", 0)
+        server.server_close()  # never started; handle_error is exercised directly
+        buffer = io.StringIO()
+        with mock.patch.object(sys, "stderr", buffer):
+            try:
+                raise ValueError("boom")
+            except ValueError:
+                server.handle_error(None, ("127.0.0.1", 4321))
+        text = buffer.getvalue()
+        self.assertIn("Traceback (most recent call last)", text)
+        self.assertIn("ValueError: boom", text)
 
 
 if __name__ == "__main__":

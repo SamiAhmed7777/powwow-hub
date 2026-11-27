@@ -28,7 +28,7 @@ from .core import ApiError
 from .db import Database
 
 APP_NAME = "Powwow Hub"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 MAX_BODY_BYTES = 64 * 1024
 SETUP_KEY_OPEN = "open"
 
@@ -1859,6 +1859,28 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        """A peer that vanishes mid-request is routine (flaky phones), not a
+        fault: one log line instead of the stdlib's twenty-line traceback.
+        This covers resets while the request line is still being read and
+        the stdlib's own error replies hitting a dead socket. Any other
+        exception keeps the full traceback.
+
+        Runs in the per-connection handler thread, already handling one
+        exception, and must never raise: a second one would escape into the
+        thread and be reported by threading's excepthook, which is the noise
+        this override exists to remove."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            sys.stderr.write(
+                "{} client went away mid-request ({})\n".format(
+                    datetime.now(timezone.utc).strftime("%H:%M:%S"), type(exc).__name__
+                )
+            )
+            sys.stderr.flush()
+            return
+        super().handle_error(request, client_address)
 
 
 def serve(app: App, host: str, port: int) -> Server:

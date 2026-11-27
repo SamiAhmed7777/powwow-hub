@@ -117,7 +117,7 @@ class ServeEntryPoint(unittest.TestCase):
 
     def test_answers_health_over_a_real_socket(self):
         health = self.server.wait_for_health()
-        self.assertEqual(health, {"ok": True, "app": "Powwow Hub", "version": "1.0.0", "setup_required": True})
+        self.assertEqual(health, {"ok": True, "app": "Powwow Hub", "version": "1.0.1", "setup_required": True})
         # The database was created inside --data-dir, not in the working directory.
         self.assertTrue(os.path.exists(os.path.join(self.server.data_dir.name, "powwow.sqlite3")))
         self.assertEqual(os.listdir(self.server.cwd.name), [])
@@ -148,7 +148,12 @@ class ServeEntryPoint(unittest.TestCase):
             [sys.executable, str(ROOT / "serve.py"), "--version"], cwd=self.server.cwd.name, capture_output=True, text=True, timeout=30
         )
         self.assertEqual(out.returncode, 0)
-        self.assertEqual(out.stdout.strip(), "Powwow Hub 1.0.0")
+        self.assertEqual(out.stdout.strip(), "Powwow Hub 1.0.1")
+        # The API's version must never drift from the package's: the health
+        # endpoint and --version have to agree on what is running.
+        from powwow import __version__
+        from powwow import api
+        self.assertEqual(api.VERSION, __version__)
 
 
 class LifecycleOverHTTP(unittest.TestCase):
