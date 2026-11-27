@@ -1,0 +1,812 @@
+"""End-to-end tests of the HTTP layer through App.handle() plus a real socket."""
+import http.client
+import json
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from unittest import mock
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+from helpers import PIN, SETUP_KEY, call, make_app  # noqa: E402
+
+from powwow import core  # noqa: E402
+from powwow.api import MAX_BODY_BYTES, serve  # noqa: E402
+
+PEER = "203.0.113.9"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.app, self.clock = make_app(self._tmp.name)
+        patcher = mock.patch.object(core, "PIN_ITERATIONS", 1000)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.token = None
+
+    def call(self, method, path, body=None, token=None, peer=PEER, headers=None, raw=None):
+        return call(self.app, method, path, body=body, token=token, peer=peer, headers=headers, raw=raw)
+
+    def ok(self, method, path, body=None, token=None, **kw):
+        status, data, _ = self.call(method, path, body=body, token=token, **kw)
+        self.assertLess(status, 300, data)
+        return data
+
+    def err(self, status, code, method, path, body=None, token=None, **kw):
+        got, data, resp = self.call(method, path, body=body, token=token, **kw)
+        self.assertEqual(got, status, data)
+        self.assertEqual(data["error"]["code"], code, data)
+        return data, resp
+
+    def setup_event(self, **over):
+        body = {
+            "setup_key": SETUP_KEY,
+            "name": "Eagle Creek Pow Wow",
+            "location": "Fairgrounds",
+            "start_date": "2026-08-14",
+            "end_date": "2026-08-16",
+            "tz": "America/Denver",
+            "pin": PIN,
+        }
+        body.update(over)
+        return self.call("POST", "/api/setup", body, peer="127.0.0.1")
+
+    def ready(self, **over):
+        status, data, _ = self.setup_event(**over)
+        self.assertEqual(status, 201, data)
+        self.token = self.login()
+        return self.token
+
+    def login(self, pin=PIN, peer="198.51.100.7"):
+        status, data, _ = self.call("POST", "/api/staff/session", {"pin": pin}, peer=peer)
+        self.assertEqual(status, 200, data)
+        return data["token"]
+
+    def register(self, first="Maria", last="Two Rivers", category_id=1, phone="4065550100", **over):
+        body = {"first_name": first, "last_name": last, "category_id": category_id, "phone": phone}
+        body.update(over)
+        status, data, _ = self.call("POST", "/api/dancers", body)
+        self.assertEqual(status, 201, data)
+        return data["dancer"]
+
+    def campsite(self, **over):
+        body = {"lead_name": "John Bear", "phone": "4065550199", "party_size": 4, "unit_type": "rv", "arrival_date": "2026-08-14"}
+        body.update(over)
+        status, data, _ = self.call("POST", "/api/campsites", body)
+        self.assertEqual(status, 201, data)
+        return data["campsite"]
+
+    def checkin(self, dancer_id, session_id=1, force=None, token=None):
+        body = {"dancer_id": dancer_id, "session_id": session_id}
+        if force is not None:
+            body["force"] = force
+        return self.call("POST", "/api/staff/checkins", body, token=token or self.token)
+
+
+class TestSetupAndBootstrap(Base):
+    def test_health_before_setup(self):
+        data = self.ok("GET", "/api/health")
+        self.assertEqual(data, {"ok": True, "app": "Powwow Hub", "version": "1.0.0", "setup_required": True})
+
+    def test_bootstrap_before_setup(self):
+        data = self.ok("GET", "/api/bootstrap")
+        self.assertTrue(data["setup_required"])
+        self.assertEqual(data["now"], "2026-08-14T18:30:00Z")
+
+    def test_setup_rejects_wrong_or_missing_key(self):
+        self.err(403, "bad_setup_key", "POST", "/api/setup", {"name": "X", "start_date": "2026-08-14", "end_date": "2026-08-15", "tz": "America/Denver", "pin": PIN, "setup_key": "zzzz"})
+        self.err(403, "bad_setup_key", "POST", "/api/setup", {"name": "X", "start_date": "2026-08-14", "end_date": "2026-08-15", "tz": "America/Denver", "pin": PIN})
+
+    def test_setup_rejects_bad_input(self):
+        base = {"setup_key": SETUP_KEY, "name": "X", "start_date": "2026-08-14", "end_date": "2026-08-15", "pin": PIN}
+        self.err(400, "invalid", "POST", "/api/setup", dict(base, tz="Nowhere/Land"))
+        self.err(400, "missing", "POST", "/api/setup", {k: v for k, v in base.items() if k != "name"})
+        self.err(400, "invalid", "POST", "/api/setup", dict(base, tz="UTC", pin="12"))
+        self.err(400, "out_of_range", "POST", "/api/setup", dict(base, tz="UTC", start_date="2026-01-01", end_date="2026-02-01"))
+
+    def test_setup_seeds_schedule_and_categories(self):
+        data = self.ok("POST", "/api/setup", {
+            "setup_key": SETUP_KEY, "name": "Eagle Creek", "location": "Fairgrounds", "start_date": "2026-08-14",
+            "end_date": "2026-08-16", "tz": "America/Denver", "pin": PIN,
+        }, peer="127.0.0.1")
+        self.assertEqual(data, {"ok": True})
+        self.assertIsNone(self.app.db.meta_get("setup_key"))
+        self.assertIsNone(self.app.setup_key_hint())
+        ev = self.app.get_event()
+        self.assertEqual((ev["name"], ev["start_date"], ev["tz"]), ("Eagle Creek", "2026-08-14", "America/Denver"))
+        self.assertNotEqual(ev["pin_hash"], PIN)
+        self.assertEqual(len(self.app.list_sessions()), 6)
+        self.assertEqual(len(self.app.list_categories()), 33)
+
+    def test_setup_twice_conflicts(self):
+        self.ready()
+        self.err(409, "already_setup", "POST", "/api/setup", {
+            "setup_key": SETUP_KEY, "name": "Again", "start_date": "2026-08-14", "end_date": "2026-08-15", "tz": "UTC", "pin": PIN,
+        }, peer="127.0.0.1")
+
+    def test_bootstrap_after_setup(self):
+        self.ready()
+        data = self.ok("GET", "/api/bootstrap")
+        self.assertFalse(data["setup_required"])
+        self.assertEqual(data["event"]["name"], "Eagle Creek Pow Wow")
+        self.assertEqual(data["active_session_id"], 1)
+        first = data["sessions"][0]
+        self.assertEqual((first["label"], first["date"], first["grand_entry"]), ("Afternoon Session", "2026-08-14", "13:00"))
+        self.assertEqual(first["status"], "checkin_open")
+        self.assertEqual(first["checkin_opens_at"], "2026-08-14T17:00:00Z")
+        self.assertEqual(first["starts_at"], "2026-08-14T19:00:00Z")
+        self.assertEqual(first["checkin_closes_at"], "2026-08-14T20:00:00Z")
+        self.assertEqual(data["sessions"][1]["status"], "upcoming")
+        self.assertEqual(data["categories"][0]["name"], "Golden Age Men's Northern Traditional")
+        self.assertEqual(data["royalty"], [])
+        self.assertEqual(data["rules"], core.DEFAULT_RULES)
+
+    def test_open_mode_and_fixed_key(self):
+        app, _ = make_app(self._tmp.name + "/open", setup_key="open")
+        self.assertEqual(app.setup_key_hint(), "open")
+        status, data, _ = call(app, "POST", "/api/setup", {"name": "Open", "start_date": "2026-08-14", "end_date": "2026-08-14", "tz": "UTC", "pin": PIN}, peer="127.0.0.1")
+        self.assertEqual(status, 201, data)
+        app2, _ = make_app(self._tmp.name + "/fixed", setup_key="wxyz-wxyz-wxyz")
+        self.assertEqual(app2.setup_key_hint(), "wxyz-wxyz-wxyz")
+        status, data, _ = call(app2, "POST", "/api/setup", {"name": "Fixed", "start_date": "2026-08-14", "end_date": "2026-08-14", "tz": "UTC", "pin": PIN, "setup_key": "WXYZ WXYZ WXYZ"}, peer="127.0.0.1")
+        self.assertEqual(status, 201, data)
+
+    def test_generated_key_is_minted_once(self):
+        app, _ = make_app(self._tmp.name + "/gen", setup_key=None)
+        hint = app.setup_key_hint()
+        self.assertRegex(hint, r"^[A-Z2-9]{4}(-[A-Z2-9]{4}){2}$")
+        app_again, _ = make_app(self._tmp.name + "/gen", setup_key=None)
+        self.assertEqual(app_again.setup_key_hint(), hint)
+
+
+class TestStaffAuth(Base):
+    def test_staff_routes_need_a_valid_token(self):
+        self.ready()
+        self.err(401, "unauthorized", "GET", "/api/staff/summary")
+        self.err(401, "unauthorized", "GET", "/api/staff/summary", token="bogus")
+        resp = self.call("GET", "/api/staff/summary")[2]
+        self.assertEqual(resp.headers["WWW-Authenticate"], 'Bearer realm="staff"')
+
+    def test_wrong_pin_is_rejected(self):
+        self.ready()
+        self.err(401, "bad_pin", "POST", "/api/staff/session", {"pin": "0000"}, peer="198.51.100.7")
+        self.err(400, "invalid", "POST", "/api/staff/session", {"pin": "abc"}, peer="198.51.100.7")
+
+    def test_login_is_rate_limited_per_address(self):
+        self.setup_event()
+        peer = "198.51.100.7"
+        for _ in range(8):
+            self.err(401, "bad_pin", "POST", "/api/staff/session", {"pin": "0000"}, peer=peer)
+        data, resp = self.err(429, "rate_limited", "POST", "/api/staff/session", {"pin": "0000"}, peer=peer)
+        self.assertIn("retry_after", data["error"])
+        self.assertEqual(resp.headers["Retry-After"], str(data["error"]["retry_after"]))
+        # the correct PIN does not bypass the limit from that address
+        self.err(429, "rate_limited", "POST", "/api/staff/session", {"pin": PIN}, peer=peer)
+        # another address is unaffected
+        self.login(peer="198.51.100.8")
+
+    def test_login_logout_and_expiry(self):
+        self.setup_event()
+        token = self.login()
+        self.assertIn("dancers", self.ok("GET", "/api/staff/summary", token=token))
+        self.assertEqual(self.ok("DELETE", "/api/staff/session", token=token), {"ok": True})
+        self.err(401, "unauthorized", "GET", "/api/staff/summary", token=token)
+        token = self.login()
+        self.app.staff_sessions[token] = time.monotonic() - 1
+        self.err(401, "session_expired", "GET", "/api/staff/summary", token=token)
+
+
+class TestDancerRegistration(Base):
+    def test_registration_assigns_sequential_numbers(self):
+        self.ready()
+        a = self.register()
+        b = self.register("John", "Bear")
+        self.assertEqual((a["number"], b["number"]), (1, 2))
+        self.assertEqual(a["category"]["name"], "Golden Age Men's Northern Traditional")
+        self.assertEqual(a["status"], "active")
+        self.assertEqual(a["points"], 0)
+        self.assertGreaterEqual(len(a["token"]), 24)
+        self.assertEqual(a["phone"], "4065550100")
+        self.assertEqual(a["name"], "Maria Two Rivers")
+
+    def test_registration_validation(self):
+        self.ready()
+        self.err(400, "missing", "POST", "/api/dancers", {"last_name": "Bear", "category_id": 1})
+        self.err(400, "invalid", "POST", "/api/dancers", {"first_name": "A", "last_name": "Bear", "category_id": 999})
+        self.err(400, "missing", "POST", "/api/dancers", {"first_name": "A", "last_name": "Bear"})
+        self.err(400, "invalid", "POST", "/api/dancers", {"first_name": "A", "last_name": "Bear", "category_id": 1, "phone": "12"})
+        self.err(400, "invalid", "POST", "/api/dancers", {"first_name": "A\x00", "last_name": "Bear", "category_id": 1})
+        self.err(400, "too_long", "POST", "/api/dancers", {"first_name": "A" * 61, "last_name": "Bear", "category_id": 1})
+
+    def test_public_profile_hides_phone_and_token(self):
+        self.ready()
+        dancer = self.register()
+        public = self.ok("GET", "/api/dancers/{}".format(dancer["id"]))["dancer"]
+        self.assertNotIn("phone", public)
+        self.assertNotIn("token", public)
+        self.assertEqual(public["number"], 1)
+        self.assertEqual(public["rank"], 1)
+        self.err(404, "not_found", "GET", "/api/dancers/999")
+
+    def test_pass_needs_matching_token(self):
+        self.ready()
+        dancer = self.register()
+        path = "/api/dancers/{}/pass".format(dancer["id"])
+        self.err(401, "unauthorized", "GET", path)
+        self.err(403, "forbidden", "GET", path, token="wrong")
+        data = self.ok("GET", path, token=dancer["token"])
+        self.assertEqual(data["dancer"]["token"], dancer["token"])
+        self.assertEqual(data["points"], [])
+
+    def test_pass_update_and_withdraw(self):
+        self.ready()
+        dancer = self.register()
+        path = "/api/dancers/{}".format(dancer["id"])
+        data = self.ok("PATCH", path, {"category_id": 5, "affiliation": "Northern Cheyenne"}, token=dancer["token"])
+        self.assertEqual(data["dancer"]["category"]["id"], 5)
+        self.err(403, "forbidden", "PATCH", path, {"category_id": 5}, token="wrong")
+        self.err(400, "invalid", "PATCH", path, {}, token=dancer["token"])
+        self.assertEqual(self.ok("DELETE", path, token=dancer["token"]), {"ok": True})
+        self.err(409, "withdrawn", "DELETE", path, token=dancer["token"])
+        self.err(409, "withdrawn", "PATCH", path, {"affiliation": "x"}, token=dancer["token"])
+        staff = self.ok("GET", "/api/staff/dancers", token=self.token)
+        self.assertEqual(staff["dancers"][0]["status"], "withdrawn")
+
+    def test_lookup_by_number_and_phone(self):
+        self.ready()
+        dancer = self.register()
+        found = self.ok("POST", "/api/dancers/lookup", {"number": 1, "phone_last4": "0100"})
+        self.assertEqual(found["dancer"]["token"], dancer["token"])
+        self.err(404, "not_found", "POST", "/api/dancers/lookup", {"number": 1, "phone_last4": "9999"})
+        self.err(400, "invalid", "POST", "/api/dancers/lookup", {"number": 1, "phone_last4": "abc"})
+        self.err(400, "missing", "POST", "/api/dancers/lookup", {"phone_last4": "0100"})
+
+    def test_registration_rate_limit(self):
+        self.ready()
+        for _ in range(60):
+            self.app.rate.hit("post:{}".format(PEER), 60, 60)
+        data, resp = self.err(429, "rate_limited", "POST", "/api/dancers", {"first_name": "A", "last_name": "B", "category_id": 1})
+        self.assertTrue(resp.headers["Retry-After"].isdigit())
+
+    def test_bad_bodies_and_routes(self):
+        self.ready()
+        self.err(400, "bad_json", "POST", "/api/dancers", raw=b"{nope")
+        self.err(400, "bad_json", "POST", "/api/dancers", raw=b"[1,2]")
+        self.err(400, "bad_json", "POST", "/api/dancers", raw=b'{"a": NaN}')
+        _, resp = self.err(405, "method_not_allowed", "PUT", "/api/dancers")
+        self.assertEqual(resp.headers["Allow"], "POST")
+        self.err(404, "not_found", "GET", "/api/nope")
+
+    def test_staff_create_with_number(self):
+        self.ready()
+        dancer = self.ok("POST", "/api/staff/dancers", {"first_name": "Staff", "last_name": "Added", "category_id": 2, "number": 50}, token=self.token)["dancer"]
+        self.assertEqual(dancer["number"], 50)
+        self.err(409, "number_taken", "POST", "/api/staff/dancers", {"first_name": "Again", "last_name": "Added", "category_id": 2, "number": 50}, token=self.token)
+        auto = self.ok("POST", "/api/staff/dancers", {"first_name": "Auto", "last_name": "Number", "category_id": 2}, token=self.token)["dancer"]
+        self.assertEqual(auto["number"], 51)
+
+    def test_staff_edit_dancer(self):
+        self.ready()
+        dancer = self.register()
+        path = "/api/staff/dancers/{}".format(dancer["id"])
+        data = self.ok("PATCH", path, {"status": "withdrawn", "first_name": "Ana"}, token=self.token)
+        self.assertEqual(data["dancer"]["status"], "withdrawn")
+        self.assertEqual(data["dancer"]["first_name"], "Ana")
+        self.err(400, "invalid", "PATCH", path, {"status": "ghost"}, token=self.token)
+        self.err(400, "invalid", "PATCH", path, {}, token=self.token)
+        self.err(404, "not_found", "PATCH", "/api/staff/dancers/999", {"status": "active"}, token=self.token)
+
+
+class TestCheckin(Base):
+    def setUp(self):
+        super().setUp()
+        self.ready()
+        self.a = self.register("Maria", "Two Rivers")
+        self.b = self.register("John", "Bear", category_id=2)
+
+    def test_checkin_outside_window_is_rejected(self):
+        self.clock.set(2026, 8, 14, 15, 0)
+        data, _ = self.err(409, "outside_window", "POST", "/api/staff/checkins", {"dancer_id": 1, "session_id": 1}, token=self.token)
+        self.assertEqual(data["error"]["opens_at"], "2026-08-14T17:00:00Z")
+        self.assertEqual(data["error"]["session_status"], "upcoming")
+
+    def test_forced_checkin_outside_window(self):
+        self.clock.set(2026, 8, 14, 15, 0)
+        data = self.ok("POST", "/api/staff/checkins", {"dancer_id": 1, "session_id": 1, "force": True}, token=self.token)
+        self.assertEqual(data["points_awarded"], 5)
+        self.assertTrue(data["checkin"]["forced"])
+        self.assertEqual(data["dancer"]["points"], 5)
+
+    def test_checkin_in_window_and_after_close(self):
+        status, data, _ = self.checkin(1)
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data["points_awarded"], 5)
+        self.assertEqual(data["checkin"]["checked_at"], "2026-08-14T18:30:00Z")
+        self.clock.set(2026, 8, 14, 20, 30)  # after the window closes
+        self.err(409, "outside_window", "POST", "/api/staff/checkins", {"dancer_id": 2, "session_id": 1}, token=self.token)
+        data = self.ok("POST", "/api/staff/checkins", {"dancer_id": 2, "session_id": 1, "force": True}, token=self.token)
+        self.assertEqual(data["points_awarded"], 5)
+
+    def test_duplicate_checkin_conflicts(self):
+        self.checkin(1)
+        self.err(409, "already_checked_in", "POST", "/api/staff/checkins", {"dancer_id": 1, "session_id": 1}, token=self.token)
+        # another session is a separate check-in
+        self.assertEqual(self.checkin(1, session_id=2, force=True)[0], 201)
+
+    def test_undo_reverses_points(self):
+        self.checkin(1)
+        dancer = self.ok("GET", "/api/dancers/1")["dancer"]
+        self.assertEqual(dancer["points"], 5)
+        self.assertEqual(len(dancer["checkins"]), 1)
+        data = self.ok("DELETE", "/api/staff/checkins/1/1", token=self.token)
+        self.assertEqual(data, {"ok": True, "points_reversed": -5})
+        dancer = self.ok("GET", "/api/dancers/1")["dancer"]
+        self.assertEqual(dancer["points"], 0)
+        self.assertEqual(dancer["checkins"], [])
+        entries = self.ok("GET", "/api/dancers/1/points")["entries"]
+        self.assertEqual([e["points"] for e in entries], [-5, 5])
+        self.assertTrue(entries[1]["reversed"])
+        self.assertEqual(entries[0]["reverses_id"], entries[1]["id"])
+        self.err(404, "not_found", "DELETE", "/api/staff/checkins/1/1", token=self.token)
+        # check in again afterwards: new points, new check-in
+        self.assertEqual(self.checkin(1)[1]["dancer"]["points"], 5)
+
+    def test_withdrawn_or_missing_subjects(self):
+        self.ok("PATCH", "/api/staff/dancers/1", {"status": "withdrawn"}, token=self.token)
+        self.err(409, "withdrawn", "POST", "/api/staff/checkins", {"dancer_id": 1, "session_id": 1}, token=self.token)
+        self.err(404, "not_found", "POST", "/api/staff/checkins", {"dancer_id": 999, "session_id": 1}, token=self.token)
+        self.err(404, "not_found", "POST", "/api/staff/checkins", {"dancer_id": 2, "session_id": 999}, token=self.token)
+        self.err(400, "missing", "POST", "/api/staff/checkins", {"dancer_id": 2}, token=self.token)
+        self.err(400, "invalid", "POST", "/api/staff/checkins", {"dancer_id": 2, "session_id": 1, "force": "yes"}, token=self.token)
+
+    def test_zero_checkin_points_are_allowed(self):
+        self.ok("PATCH", "/api/staff/event", {"rules": dict(core.DEFAULT_RULES, checkin=0)}, token=self.token)
+        data = self.checkin(1)[1]
+        self.assertEqual(data["points_awarded"], 0)
+        self.assertEqual(data["dancer"]["points"], 0)
+
+    def test_recent_checkins_and_single_dancer(self):
+        self.checkin(1)
+        self.clock.set(2026, 8, 14, 18, 31)
+        self.checkin(2)
+        data = self.ok("GET", "/api/staff/checkins?session_id=1", token=self.token)
+        self.assertEqual([(c["number"], c["name"]) for c in data["checkins"]], [(2, "John Bear"), (1, "Maria Two Rivers")])
+        self.assertEqual(data["checkins"][0]["checked_at"], "2026-08-14T18:31:00Z")
+        self.assertEqual(self.ok("GET", "/api/staff/checkins?session_id=2", token=self.token)["checkins"], [])
+        self.err(404, "not_found", "GET", "/api/staff/checkins?session_id=999", token=self.token)
+        self.err(400, "missing", "GET", "/api/staff/checkins", token=self.token)
+        one = self.ok("GET", "/api/staff/dancers/1", token=self.token)
+        self.assertEqual(one["dancer"]["phone"], "4065550100")
+        self.assertEqual([e["reason"] for e in one["points"]], ["checkin"])
+        self.err(404, "not_found", "GET", "/api/staff/dancers/999", token=self.token)
+
+    def test_roster_and_summary(self):
+        self.checkin(1)
+        data = self.ok("GET", "/api/staff/dancers?session_id=1", token=self.token)
+        by_id = {d["id"]: d for d in data["dancers"]}
+        self.assertTrue(by_id[1]["checked_in"])
+        self.assertFalse(by_id[2]["checked_in"])
+        self.assertEqual(by_id[1]["phone"], "4065550100")
+        self.assertEqual(len(self.ok("GET", "/api/staff/dancers?q=john", token=self.token)["dancers"]), 1)
+        self.assertEqual(self.ok("GET", "/api/staff/dancers?q=zzz", token=self.token)["dancers"], [])
+        self.err(400, "invalid", "GET", "/api/staff/dancers?session_id=abc", token=self.token)
+        self.err(404, "not_found", "GET", "/api/staff/dancers?session_id=999", token=self.token)
+        self.err(400, "invalid", "GET", "/api/staff/dancers?status=ghost", token=self.token)
+        summary = self.ok("GET", "/api/staff/summary", token=self.token)
+        self.assertEqual(summary["active_session_id"], 1)
+        self.assertEqual(summary["dancers"], {"active": 2, "withdrawn": 0, "checked_in": 1})
+
+
+class TestPoints(Base):
+    def setUp(self):
+        super().setUp()
+        self.ready()
+        self.a = self.register("Maria", "Two Rivers")
+        self.b = self.register("John", "Bear", category_id=2)
+
+    def points(self, **body):
+        body.setdefault("subject_type", "dancer")
+        body.setdefault("subject_id", self.a["id"])
+        return self.call("POST", "/api/staff/points", body, token=self.token)
+
+    def test_place_points_feed_the_standings(self):
+        status, data, _ = self.points(reason="place", points=5, session_id=1, note="1st")
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data["entry"]["points"], 5)
+        self.assertEqual(data["entry"]["session"]["label"], "Afternoon Session")
+        self.assertFalse(data["entry"]["reversed"])
+        self.points(subject_id=self.b["id"], reason="place", points=3, session_id=1)
+        self.points(reason="manual", points=-2, note="correction")
+        standings = self.ok("GET", "/api/standings")
+        rows = {c["category"]["id"]: c["rows"] for c in standings["categories"]}
+        self.assertEqual(rows[1][0]["points"], 3)
+        self.assertEqual(rows[1][0]["rank"], 1)
+        self.assertEqual(rows[2][0]["points"], 3)
+        self.assertEqual(rows[2][0]["name"], "John Bear")
+
+    def test_place_by_number_takes_points_from_rules(self):
+        status, data, _ = self.points(place=1, session_id=1)
+        self.assertEqual(status, 201, data)
+        self.assertEqual((data["entry"]["points"], data["entry"]["reason"], data["entry"]["note"]), (5, "place", "1st place"))
+        status, data, _ = self.points(place=2, session_id=2, note="drum 2")
+        self.assertEqual((data["entry"]["points"], data["entry"]["note"]), (3, "drum 2"))
+        self.err(400, "invalid", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": self.a["id"], "place": 4, "session_id": 1}, token=self.token)
+        self.err(400, "out_of_range", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": self.a["id"], "place": 11}, token=self.token)
+        self.err(400, "missing", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": self.a["id"], "place": 2}, token=self.token)
+
+    def test_duplicate_place_is_rejected_until_reversed(self):
+        self.points(reason="place", points=5, session_id=1)
+        self.err(409, "duplicate_place", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": self.a["id"], "reason": "place", "points": 5, "session_id": 1}, token=self.token)
+        entry = self.ok("GET", "/api/staff/points?subject_type=dancer&subject_id={}".format(self.a["id"]), token=self.token)["entries"][0]
+        self.ok("DELETE", "/api/staff/points/{}".format(entry["id"]), token=self.token)
+        status, data, _ = self.points(reason="place", points=5, session_id=1)
+        self.assertEqual(status, 201, data)
+
+    def test_points_validation(self):
+        self.err(400, "missing", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": 1, "reason": "place"}, token=self.token)
+        self.err(400, "invalid", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": 1, "reason": "checkin", "points": 5}, token=self.token)
+        self.err(400, "invalid", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": 1, "reason": "manual", "points": 0}, token=self.token)
+        self.err(400, "invalid", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": 1, "reason": "trophy", "points": 1}, token=self.token)
+        self.err(400, "invalid", "POST", "/api/staff/points", {"subject_type": "vendor", "subject_id": 1, "reason": "manual", "points": 1}, token=self.token)
+        self.err(400, "invalid", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": 1, "reason": "manual", "points": 1, "session_id": 999}, token=self.token)
+        self.err(404, "not_found", "POST", "/api/staff/points", {"subject_type": "royalty", "subject_id": 1, "reason": "manual", "points": 1}, token=self.token)
+        self.ok("PATCH", "/api/staff/dancers/{}".format(self.b["id"]), {"status": "withdrawn"}, token=self.token)
+        self.err(409, "withdrawn", "POST", "/api/staff/points", {"subject_type": "dancer", "subject_id": self.b["id"], "reason": "manual", "points": 1}, token=self.token)
+
+    def test_void_creates_reversal_and_cannot_repeat(self):
+        entry = self.points(reason="manual", points=4, note="typo")[1]["entry"]
+        self.assertEqual(self.ok("DELETE", "/api/staff/points/{}".format(entry["id"]), token=self.token), {"ok": True})
+        entries = self.ok("GET", "/api/dancers/{}/points".format(self.a["id"]))["entries"]
+        self.assertEqual([e["points"] for e in entries], [-4, 4])
+        self.assertTrue(entries[1]["reversed"])
+        self.assertEqual(entries[0]["reverses_id"], entry["id"])
+        self.err(409, "already_reversed", "DELETE", "/api/staff/points/{}".format(entry["id"]), token=self.token)
+        self.err(409, "is_reversal", "DELETE", "/api/staff/points/{}".format(entries[0]["id"]), token=self.token)
+        self.err(404, "not_found", "DELETE", "/api/staff/points/9999", token=self.token)
+        self.assertEqual(self.ok("GET", "/api/dancers/{}".format(self.a["id"]))["dancer"]["points"], 0)
+
+    def test_royalty_crud_points_and_standings(self):
+        created = self.ok("POST", "/api/staff/royalty", {"name": "Sarah White", "title": "Princess", "division": "Junior"}, token=self.token)["royalty"]
+        rid = created["id"]
+        self.assertEqual(created["status"], "active")
+        updated = self.ok("PATCH", "/api/staff/royalty/{}".format(rid), {"title": "Senior Princess", "number": 7}, token=self.token)["royalty"]
+        self.assertEqual((updated["title"], updated["number"]), ("Senior Princess", 7))
+        self.err(400, "missing", "POST", "/api/staff/royalty", {"title": "x"}, token=self.token)
+        self.err(400, "invalid", "PATCH", "/api/staff/royalty/{}".format(rid), {}, token=self.token)
+        self.err(404, "not_found", "PATCH", "/api/staff/royalty/999", {"title": "x"}, token=self.token)
+        for reason, pts in (("attendance", 2), ("participation", 3)):
+            status, data, _ = self.call("POST", "/api/staff/points", {"subject_type": "royalty", "subject_id": rid, "reason": reason, "points": pts, "session_id": 2}, token=self.token)
+            self.assertEqual(status, 201, data)
+        public = self.ok("GET", "/api/standings")["royalty"]
+        self.assertEqual(public, [dict(updated, points=5, rank=1)])
+        staff_list = self.ok("GET", "/api/staff/royalty", token=self.token)["royalty"]
+        self.assertEqual((staff_list[0]["points"], staff_list[0]["rank"]), (5, 1))
+        ledger = self.ok("GET", "/api/staff/points?subject_type=royalty&subject_id={}".format(rid), token=self.token)["entries"]
+        self.assertEqual([e["reason"] for e in ledger], ["participation", "attendance"])
+        self.ok("PATCH", "/api/staff/royalty/{}".format(rid), {"status": "withdrawn"}, token=self.token)
+        self.assertEqual(self.ok("GET", "/api/standings")["royalty"], [])
+
+
+class TestCampsites(Base):
+    def test_registration_returns_code(self):
+        self.ready()
+        camp = self.campsite(power=True, unit_detail="30 ft")
+        self.assertRegex(camp["code"], r"^[A-Z2-9]{6}$")
+        self.assertEqual(camp["status"], "registered")
+        self.assertTrue(camp["power"])
+        self.assertEqual(camp["unit_detail"], "30 ft")
+        self.assertEqual(camp["party_size"], 4)
+
+    def test_registration_validation(self):
+        self.ready()
+        self.err(400, "missing", "POST", "/api/campsites", {"phone": "4065550199", "party_size": 2, "unit_type": "tent", "arrival_date": "2026-08-14"})
+        self.err(400, "invalid", "POST", "/api/campsites", {"lead_name": "A", "phone": "4065550199", "party_size": 2, "unit_type": "castle", "arrival_date": "2026-08-14"})
+        self.err(400, "out_of_range", "POST", "/api/campsites", {"lead_name": "A", "phone": "4065550199", "party_size": 0, "unit_type": "tent", "arrival_date": "2026-08-14"})
+        self.err(400, "out_of_range", "POST", "/api/campsites", {"lead_name": "A", "phone": "4065550199", "party_size": 2, "unit_type": "tent", "arrival_date": "2026-08-20"})
+        self.err(400, "missing", "POST", "/api/campsites", {"lead_name": "A", "party_size": 2, "unit_type": "tent", "arrival_date": "2026-08-14"})
+        self.ok("POST", "/api/campsites", {"lead_name": "A B", "phone": "4065550199", "party_size": 2, "unit_type": "tent", "arrival_date": "2026-08-13"})  # day before is fine
+
+    def test_lookup_by_code(self):
+        self.ready()
+        camp = self.campsite()
+        self.assertEqual(self.ok("GET", "/api/campsites/" + camp["code"])["campsite"]["code"], camp["code"])
+        self.err(404, "not_found", "GET", "/api/campsites/ZZZZZZ")
+        self.err(404, "not_found", "GET", "/api/campsites/../etc")
+
+    def test_lookup_by_code_is_throttled_per_address(self):
+        # The code alone opens a registration (phone and notes included), so
+        # guessing is rate limited while a busy ground sharing one address is not.
+        self.ready()
+        for _ in range(300):
+            self.err(404, "not_found", "GET", "/api/campsites/ZZZZZZ")
+        data, resp = self.err(429, "rate_limited", "GET", "/api/campsites/ZZZZZZ")
+        self.assertEqual(resp.headers["Retry-After"], str(data["error"]["retry_after"]))
+        # the limit covers the change routes too, from the same address
+        self.err(429, "rate_limited", "PATCH", "/api/campsites/ZZZZZZ", {"party_size": 2})
+        # another address is unaffected
+        self.err(404, "not_found", "GET", "/api/campsites/ZZZZZZ", peer="198.51.100.4")
+
+    def test_self_service_update_and_cancel(self):
+        self.ready()
+        camp = self.campsite()
+        path = "/api/campsites/" + camp["code"]
+        data = self.ok("PATCH", path, {"party_size": 6, "notes": "Late arrival"})
+        self.assertEqual(data["campsite"]["party_size"], 6)
+        self.assertEqual(data["campsite"]["lead_name"], "John Bear")
+        self.err(400, "invalid", "PATCH", path, {"party_size": "six"})
+        camp_id = self.app.db.one("SELECT id FROM campsites WHERE code = ?", (camp["code"],))["id"]
+        self.ok("POST", "/api/staff/campsites/{}/checkin".format(camp_id), {"spot": "A12"}, token=self.token)
+        self.err(409, "bad_state", "PATCH", path, {"party_size": 3})
+        self.err(409, "bad_state", "POST", path + "/cancel")
+        self.assertEqual(self.ok("GET", path)["campsite"]["status"], "checked_in")
+        other = self.campsite(lead_name="Kim Fox")
+        self.assertEqual(self.ok("POST", "/api/campsites/{}/cancel".format(other["code"])), {"ok": True})
+        self.assertEqual(self.ok("GET", "/api/campsites/" + other["code"])["campsite"]["status"], "cancelled")
+
+    def test_staff_transitions(self):
+        self.ready()
+        camp = self.campsite()
+        camp_id = self.app.db.one("SELECT id FROM campsites WHERE code = ?", (camp["code"],))["id"]
+        base = "/api/staff/campsites/{}".format(camp_id)
+        self.err(409, "bad_state", "POST", base + "/checkout", token=self.token)
+        data = self.ok("POST", base + "/checkin", {"spot": "B-7"}, token=self.token)
+        self.assertEqual(data["campsite"]["status"], "checked_in")
+        self.assertEqual(data["campsite"]["spot"], "B-7")
+        self.assertEqual(data["campsite"]["checked_in_at"], "2026-08-14T18:30:00Z")
+        self.err(409, "bad_state", "POST", base + "/checkin", token=self.token)
+        self.assertEqual(self.ok("POST", base + "/checkout", token=self.token)["campsite"]["status"], "departed")
+        self.assertEqual(self.ok("POST", base + "/reopen", token=self.token)["campsite"]["status"], "registered")
+        self.assertIsNone(self.app.db.one("SELECT checked_in_at FROM campsites WHERE id = ?", (camp_id,))[0])
+        self.assertEqual(self.ok("POST", base + "/checkin", token=self.token)["campsite"]["spot"], "B-7")
+        self.err(409, "bad_state", "POST", base + "/cancel", token=self.token)  # an occupied site leaves via checkout
+        self.ok("POST", base + "/checkout", token=self.token)
+        self.err(409, "bad_state", "POST", base + "/cancel", token=self.token)
+        self.assertEqual(self.ok("POST", base + "/reopen", token=self.token)["campsite"]["status"], "registered")
+        self.assertEqual(self.ok("POST", base + "/cancel", token=self.token)["campsite"]["status"], "cancelled")
+        self.err(409, "bad_state", "POST", base + "/cancel", token=self.token)
+        self.err(409, "bad_state", "PATCH", base, {"spot": "C1"}, token=self.token)
+        self.assertEqual(self.ok("POST", base + "/reopen", token=self.token)["campsite"]["status"], "registered")
+        self.err(404, "not_found", "POST", "/api/staff/campsites/999/checkin", token=self.token)
+
+    def test_staff_list_and_edit(self):
+        self.ready()
+        a = self.campsite(lead_name="Ann Doe")
+        b = self.campsite(lead_name="Bob Roe", arrival_date="2026-08-15")
+        bid = self.app.db.one("SELECT id FROM campsites WHERE code = ?", (b["code"],))["id"]
+        self.ok("POST", "/api/staff/campsites/{}/checkin".format(bid), token=self.token)
+        everything = self.ok("GET", "/api/staff/campsites", token=self.token)["campsites"]
+        self.assertEqual([c["code"] for c in everything], [a["code"], b["code"]])  # waiting first
+        self.assertEqual(len(self.ok("GET", "/api/staff/campsites?status=checked_in", token=self.token)["campsites"]), 1)
+        self.assertEqual(self.ok("GET", "/api/staff/campsites?q=" + a["code"], token=self.token)["campsites"][0]["lead_name"], "Ann Doe")
+        self.assertEqual(self.ok("GET", "/api/staff/campsites?q=zzz", token=self.token)["campsites"], [])
+        self.err(400, "invalid", "GET", "/api/staff/campsites?status=lost", token=self.token)
+        aid = self.app.db.one("SELECT id FROM campsites WHERE code = ?", (a["code"],))["id"]
+        data = self.ok("PATCH", "/api/staff/campsites/{}".format(aid), {"spot": "A1", "party_size": 9}, token=self.token)
+        self.assertEqual((data["campsite"]["spot"], data["campsite"]["party_size"]), ("A1", 9))
+        self.err(400, "invalid", "PATCH", "/api/staff/campsites/{}".format(aid), {}, token=self.token)
+        self.err(404, "not_found", "PATCH", "/api/staff/campsites/999", {"spot": "A1"}, token=self.token)
+
+
+class TestStaffAdmin(Base):
+    def test_sessions_crud(self):
+        self.ready()
+        made = self.ok("POST", "/api/staff/sessions", {"label": "Drum Contest", "date": "2026-08-15", "grand_entry": "10:00", "notes": ""}, token=self.token)["session"]
+        self.assertEqual(made["id"], 7)
+        self.err(400, "invalid", "POST", "/api/staff/sessions", {"label": "X", "date": "2026-08-15", "grand_entry": "7am"}, token=self.token)
+        self.err(400, "missing", "POST", "/api/staff/sessions", {"label": "X"}, token=self.token)
+        patched = self.ok("PATCH", "/api/staff/sessions/7", {"grand_entry": "10:30"}, token=self.token)["session"]
+        self.assertEqual((patched["grand_entry"], patched["label"]), ("10:30", "Drum Contest"))
+        self.assertEqual(self.ok("DELETE", "/api/staff/sessions/7", token=self.token), {"deleted": True})
+        self.err(404, "not_found", "DELETE", "/api/staff/sessions/7", token=self.token)
+        dancer = self.register()
+        self.checkin(dancer["id"], session_id=6, force=True)
+        self.assertEqual(self.ok("DELETE", "/api/staff/sessions/6", token=self.token), {"archived": True})
+        self.assertEqual(len(self.ok("GET", "/api/bootstrap")["sessions"]), 5)
+        self.err(404, "not_found", "POST", "/api/staff/checkins", {"dancer_id": dancer["id"], "session_id": 6, "force": True}, token=self.token)
+        self.ok("PATCH", "/api/staff/sessions/6", {"archived": False}, token=self.token)
+        self.assertEqual(len(self.ok("GET", "/api/bootstrap")["sessions"]), 6)
+
+    def test_categories_crud(self):
+        self.ready()
+        made = self.ok("POST", "/api/staff/categories", {"division": "Women's", "age_group": "Adult (18-54)", "style": "Buckskin", "name": "Adult Women's Buckskin"}, token=self.token)["category"]
+        self.assertEqual(made["id"], 34)
+        self.err(400, "invalid", "POST", "/api/staff/categories", {"division": "W", "age_group": "A", "style": "S", "name": "x"}, token=self.token)
+        self.err(400, "missing", "POST", "/api/staff/categories", {"division": "Women's", "age_group": "Adult (18-54)", "style": "Buckskin"}, token=self.token)
+        self.ok("PATCH", "/api/staff/categories/34", {"name": "Adult Women's Buckskin Dress"}, token=self.token)
+        self.assertEqual(self.ok("DELETE", "/api/staff/categories/34", token=self.token), {"deleted": True})
+        self.register()
+        self.assertEqual(self.ok("DELETE", "/api/staff/categories/1", token=self.token), {"archived": True})
+        self.err(400, "invalid", "POST", "/api/dancers", {"first_name": "A", "last_name": "B", "category_id": 1})
+        self.err(400, "invalid", "PATCH", "/api/staff/dancers/1", {"category_id": 1}, token=self.token)
+        self.ok("PATCH", "/api/staff/categories/1", {"archived": False}, token=self.token)
+        self.ok("PATCH", "/api/staff/dancers/1", {"category_id": 1}, token=self.token)
+        self.err(404, "not_found", "DELETE", "/api/staff/categories/999", token=self.token)
+
+    def test_event_update_rules_and_pin(self):
+        self.ready()
+        event = self.ok("GET", "/api/staff/event", token=self.token)
+        self.assertEqual(event["event"]["rules"], core.DEFAULT_RULES)
+        self.assertEqual(len(event["sessions"]), 6)
+        self.assertEqual(len(event["categories"]), 33)
+        data = self.ok("PATCH", "/api/staff/event", {"name": "Renamed", "rules": dict(core.DEFAULT_RULES, checkin=10, checkin_opens_min=90)}, token=self.token)
+        self.assertEqual(data["event"]["name"], "Renamed")
+        self.assertEqual(data["event"]["rules"]["checkin"], 10)
+        self.err(400, "invalid", "PATCH", "/api/staff/event", {"rules": {"places": {}}}, token=self.token)
+        self.err(400, "invalid", "PATCH", "/api/staff/event", {}, token=self.token)
+        self.err(400, "invalid", "PATCH", "/api/staff/event", {"end_date": "2026-08-01"}, token=self.token)
+        # A second staff device is signed in before the PIN changes.
+        other = self.login(pin=PIN, peer="198.51.100.8")
+        self.ok("GET", "/api/staff/summary", token=other)
+        self.assertEqual(self.ok("POST", "/api/staff/event/pin", {"pin": "9999"}, token=self.token), {"ok": True})
+        self.err(401, "bad_pin", "POST", "/api/staff/session", {"pin": PIN}, peer="198.51.100.9")
+        # The old PIN no longer works and the other device's token is revoked;
+        # the device that changed the PIN keeps working.
+        self.err(401, "unauthorized", "GET", "/api/staff/summary", token=other)
+        self.ok("GET", "/api/staff/summary", token=self.token)
+        self.login(pin="9999", peer="198.51.100.9")
+        self.assertEqual(self.ok("GET", "/api/bootstrap")["event"]["name"], "Renamed")
+
+    def test_audit_log(self):
+        self.ready()
+        dancer = self.register()
+        self.checkin(dancer["id"])
+        log = self.ok("GET", "/api/staff/audit", token=self.token)["audit"]
+        actions = [row["action"] for row in log]
+        self.assertEqual(actions[:3], ["checkin", "dancer.create", "event.create"])
+        self.assertEqual(log[0]["actor"], "staff")
+        self.assertEqual(log[1]["actor"], "self")
+        self.assertEqual(len(self.ok("GET", "/api/staff/audit?limit=2", token=self.token)["audit"]), 2)
+        self.err(400, "invalid", "GET", "/api/staff/audit?limit=x", token=self.token)
+
+
+class TestHardening(Base):
+    def test_static_and_spa_fallback(self):
+        status, _, resp = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertTrue(resp.content_type.startswith("text/html"))
+        self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("default-src 'self'", resp.headers["Content-Security-Policy"])
+        self.assertEqual(resp.headers["X-Frame-Options"], "DENY")
+        self.assertEqual(resp.headers["Cache-Control"], "no-cache")
+        self.assertRegex(resp.headers["ETag"], r'^"[0-9a-f]{20}"$')
+        status, _, resp = self.call("GET", "/schedule")
+        self.assertEqual(status, 200)
+        self.assertTrue(resp.content_type.startswith("text/html"))
+        self.assertEqual(self.call("GET", "/nope.css")[0], 404)
+        etag = resp.headers["ETag"]
+        status, _, resp = self.call("GET", "/", headers={"If-None-Match": etag})
+        self.assertEqual(status, 304)
+        self.assertEqual(resp.data, b"")
+
+    def test_static_traversal_is_blocked(self):
+        for path in ("/../etc/passwd", "/%2e%2e/%2e%2e/%2e%2e/etc/passwd", "/..%2f..%2fetc%2fpasswd", "/api/../../etc/passwd"):
+            status, data, resp = self.call("GET", path)
+            self.assertIn(status, (403, 404), path)
+            self.assertNotIn(b"root:", resp.data)
+
+    def test_forwarded_for_trusted_only_from_loopback(self):
+        self.ready()
+        for _ in range(60):
+            self.app.rate.hit("post:198.51.100.60", 60, 60)
+        body = {"first_name": "A", "last_name": "B", "category_id": 1}
+        # proxy on loopback: the forwarded address is the client
+        self.err(429, "rate_limited", "POST", "/api/dancers", body, peer="127.0.0.1", headers={"X-Forwarded-For": "203.0.113.1, 198.51.100.60"})
+        # a remote peer forging the header is ignored
+        self.assertEqual(self.call("POST", "/api/dancers", body, peer="10.9.8.7", headers={"X-Forwarded-For": "198.51.100.60"})[0], 201)
+
+    def test_client_address_normalisation(self):
+        from powwow.api import client_ip, normalize_ip
+
+        self.assertEqual(normalize_ip("2001:db8:abcd:1234:5678:9abc:def0:1234"), "2001:db8:abcd:1234::")
+        self.assertEqual(normalize_ip(" 203.0.113.5 "), "203.0.113.5")
+        self.assertEqual(normalize_ip("garbage"), "garbage")
+        self.assertEqual(client_ip({"X-Forwarded-For": "bad"}, "127.0.0.1"), "bad")
+        self.assertEqual(client_ip({"X-Forwarded-For": ""}, "127.0.0.1"), "127.0.0.1")
+        self.assertEqual(client_ip({}, "garbage"), "garbage")
+        self.assertEqual(client_ip({}, "::1"), "::1")
+
+    def test_error_responses_carry_security_headers(self):
+        status, data, resp = self.call("GET", "/api/nope")
+        self.assertEqual(status, 404)
+        self.assertEqual(data["error"]["code"], "not_found")
+        self.assertEqual(resp.headers["X-Frame-Options"], "DENY")
+        self.assertEqual(resp.headers["Cache-Control"], "no-store")
+        self.assertEqual(self.call("GET", "/api/nope")[0], 404)
+
+    def test_internal_errors_are_not_leaked(self):
+        self.ready()
+        with mock.patch.object(self.app, "get_event", side_effect=RuntimeError("secret db path /var/lib/x")):
+            status, data, resp = self.call("GET", "/api/health")
+        self.assertEqual(status, 500)
+        self.assertEqual(data, {"error": {"code": "internal", "message": "Something went wrong on our side."}})
+
+
+class TestHTTPServer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.app, cls.clock = make_app(cls._tmp.name)
+        with mock.patch.object(core, "PIN_ITERATIONS", 1000):
+            status, data, _ = call(cls.app, "POST", "/api/setup", {
+                "setup_key": SETUP_KEY, "name": "Socket Test", "start_date": "2026-08-14", "end_date": "2026-08-14", "tz": "UTC", "pin": PIN,
+            }, peer="127.0.0.1")
+        assert status == 201, data
+        cls.server = serve(cls.app, "127.0.0.1", 0)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+        cls._tmp.cleanup()
+
+    def connection(self):
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+
+    def test_keep_alive_end_to_end(self):
+        conn = self.connection()
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(resp.read())["setup_required"], False)
+        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+        body = json.dumps({"first_name": "Ana", "last_name": "Blue Bird", "category_id": 3}).encode()
+        conn.request("POST", "/api/dancers", body, {"Content-Type": "application/json", "Content-Length": str(len(body))})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 201)
+        self.assertEqual(json.loads(resp.read())["dancer"]["number"], 1)
+        conn.request("GET", "/api/nope")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 404)
+        self.assertEqual(json.loads(resp.read())["error"]["code"], "not_found")
+        conn.close()
+
+    def test_head_has_headers_but_no_body(self):
+        conn = self.connection()
+        conn.request("HEAD", "/api/health")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.read(), b"")
+        conn.close()
+
+    def test_oversized_body_is_refused(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sock.sendall(
+            b"POST /api/dancers HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (MAX_BODY_BYTES + 1)
+            + b"x" * 100
+        )
+        time.sleep(0.2)
+        head = sock.recv(4096).decode()
+        sock.close()
+        self.assertTrue(head.startswith("HTTP/1.1 413"), head[:80])
+        self.assertIn("too_large", head)
+
+    def test_chunked_body_is_refused(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sock.sendall(b"POST /api/dancers HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        head = sock.recv(4096).decode()
+        sock.close()
+        self.assertTrue(head.startswith("HTTP/1.1 411"), head[:80])
+
+    def test_static_over_socket(self):
+        conn = self.connection()
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("text/html", resp.getheader("Content-Type"))
+        self.assertIn("frame-ancestors 'none'", resp.getheader("Content-Security-Policy"))
+        self.assertTrue(resp.read().strip().endswith(b"</html>"))
+        conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

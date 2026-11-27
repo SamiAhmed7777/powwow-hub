@@ -1,0 +1,13 @@
+{
+  "name": "Powwow Hub",
+  "short_name": "Powwow",
+  "description": "Grand Entry times, dancer check-in, contest points and campsite registration.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#faf6ef",
+  "theme_color": "#9a2b1c",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

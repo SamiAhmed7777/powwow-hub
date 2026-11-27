@@ -1,0 +1,1268 @@
+// Staff tools: sign-in, the Grand Entry check-in desk, dancer records, points,
+// royalty, campsites, schedule, categories and event settings.
+
+import { api, setStaffToken, store } from './api.js';
+import {
+  esc, field, formValues, validTz, fmtDay, fmtDayShort, fmtTime, fmtStamp, fmtClock,
+  ordinal, statusChip, CAMP_STATUS, UNITS, AUDIT_LABEL, alertBox, errorHtml,
+  emptyBox, toast, busy, confirmAction, showFormError, clearFormError, bind, ledgerRows, debounce,
+} from './ui.js';
+import { createScanner, canScan, cameraMessage, dancerPayload, parseQr } from './qr.js';
+import { categorySelect } from './public.js';
+
+const NAV = [
+  ['staffcheckin', 'Check-in'],
+  ['staffroster', 'Dancers'],
+  ['staffpoints', 'Points'],
+  ['staffroyalty', 'Royalty'],
+  ['staffcamps', 'Campsites'],
+  ['staffschedule', 'Schedule'],
+  ['staffcategories', 'Categories'],
+  ['staffsettings', 'Settings'],
+];
+
+const staffNav = (active) =>
+  `<nav class="staffnav" aria-label="Staff tools">${NAV.map(([name, label]) => `<a href="#/${name}"${name === active ? ' aria-current="page"' : ''}>${label}</a>`).join('')}<a href="#/schedule" data-action="signout">Exit staff</a></nav>`;
+
+const sessionOptions = (sessions, selected, tz) =>
+  sessions
+    .map((s) => `<option value="${s.id}"${s.id === selected ? ' selected' : ''}>${esc(s.label)} · ${esc(fmtDayShort(s.starts_at, tz))} ${esc(fmtTime(s.starts_at, tz))}</option>`)
+    .join('');
+
+const windowText = (s, tz) =>
+  `Grand Entry ${fmtDay(s.starts_at, tz)} at ${fmtTime(s.starts_at, tz)} · check-in ${fmtTime(s.checkin_opens_at, tz)} – ${fmtTime(s.checkin_closes_at, tz)}`;
+
+// --------------------------------------------------------------- sign-in ----
+
+export async function renderLogin(p, ctx) {
+  const boot = await ctx.bootstrap();
+  return `
+  <h1>Staff sign-in</h1>
+  <p class="lead">${esc(boot.event.name)}. Enter the staff PIN to open the check-in desk, registration and points tools.</p>
+  <form class="card form" data-form="login">
+    ${field('Staff PIN', '<input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,10}" minlength="4" maxlength="10" autocomplete="off" required>', 'Stays signed in on this device for 12 hours.')}
+    <button class="btn btn-primary btn-block" type="submit">Sign in</button>
+  </form>`;
+}
+
+export function mountLogin(root, p, ctx) {
+  bind(root, ctx.signal, {
+    submit: {
+      login: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/session', { pin: v.pin }));
+          setStaffToken(data.token);
+          const next = ctx.pending || { name: 'staffcheckin' };
+          ctx.navigate(next.name, next.param, next.scan || null);
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+}
+
+export async function signOut(ctx) {
+  try {
+    await api('DELETE', '/staff/session', undefined, { staff: true });
+  } catch {
+    // The token is dropped locally either way.
+  }
+  setStaffToken(null);
+  toast('Signed out of staff tools');
+  ctx.navigate('schedule');
+}
+
+// --------------------------------------------------------- check-in desk ----
+
+// State line for one dancer in one session, with the button that fits.
+function checkinStateHtml(dancer, session, checkin, tz, notice = '') {
+  if (dancer.status !== 'active') {
+    return alertBox('danger', `This registration was withdrawn. <a href="#/staffdancer/${dancer.id}">Open the dancer record</a> to restore it.`);
+  }
+  if (checkin) {
+    return `${alertBox(
+      'ok',
+      `<strong>Checked in</strong> at ${esc(fmtStamp(checkin.checked_at, tz))}${checkin.forced ? ' (outside the check-in window)' : ''}.`
+    )}<button class="btn btn-block" data-action="undo" data-id="${dancer.id}">Undo check-in</button>`;
+  }
+  const outside = session.status === 'upcoming' || session.status === 'closed';
+  const reason = notice || (outside ? (session.status === 'upcoming' ? 'Check-in has not opened for this session yet.' : 'Check-in has closed for this session.') : '');
+  return `${reason ? alertBox('warn', esc(reason)) : ''}<button class="btn ${outside ? '' : 'btn-ok'} btn-block" data-action="do-checkin" data-id="${dancer.id}" data-force="${outside ? '1' : '0'}">${outside ? 'Check in anyway' : 'Check in'}</button>`;
+}
+
+// Handlers shared by the desk and the dancer record. `sessionId()` reads the
+// selected session; `onDone(data, err)` refreshes the surrounding view.
+function checkinHandlers(sessionId, onDone) {
+  return {
+    'do-checkin': async (btn) => {
+      const force = btn.dataset.force === '1';
+      if (force && !confirmAction('Check-in is outside the window for this session. Check this dancer in anyway?')) return;
+      try {
+        const data = await busy(btn, () =>
+          api('POST', '/staff/checkins', { dancer_id: Number(btn.dataset.id), session_id: sessionId(), force }, { staff: true })
+        );
+        toast(`Checked in #${data.dancer.number} ${data.dancer.name}${data.points_awarded ? ` · +${data.points_awarded} points` : ''}`, 'ok');
+        await onDone(data);
+      } catch (err) {
+        toast(err.message, 'danger');
+        await onDone(null, err);
+      }
+    },
+    undo: async (btn) => {
+      if (!confirmAction('Undo this check-in? Any points it earned are reversed.')) return;
+      try {
+        await api('DELETE', `/staff/checkins/${btn.dataset.id}/${sessionId()}`, undefined, { staff: true });
+        toast('Check-in undone');
+        await onDone();
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    },
+  };
+}
+
+function recentHtml(checkins, tz) {
+  if (!checkins.length) return '<li class="muted">Nobody is checked in for this session yet.</li>';
+  return checkins
+    .map(
+      (c) => `<li><div class="row"><div><strong>#${c.number}</strong> ${esc(c.name)}<div class="muted small">${esc(c.category)} · ${esc(fmtTime(c.checked_at, tz))}${c.forced ? ' · forced' : ''}</div></div><button class="btn btn-sm" data-action="undo" data-id="${c.dancer_id}">Undo</button></div></li>`
+    )
+    .join('');
+}
+
+export async function renderCheckin(p, ctx) {
+  const boot = await ctx.bootstrap();
+  const tz = boot.event.tz;
+  const sessions = boot.sessions;
+  if (!sessions.length) {
+    return `${staffNav('staffcheckin')}<h1>Grand Entry check-in</h1>${emptyBox('No Grand Entry sessions yet. Add one under Schedule.')}`;
+  }
+  const stored = Number(store.get('session', 0));
+  const session = sessions.find((s) => s.id === stored) || sessions.find((s) => s.id === boot.active_session_id) || sessions[0];
+  const recent = await api('GET', `/staff/checkins?session_id=${session.id}`, undefined, { staff: true });
+  return `
+  ${staffNav('staffcheckin')}
+  <h1>Grand Entry check-in</h1>
+  <form class="card form" data-form="find" autocomplete="off">
+    ${field('Session', `<select name="session_id" data-change="session">${sessionOptions(sessions, session.id, tz)}</select>`, `<span data-role="session-hint">${windowText(session, tz)} · ${statusChip(session.status)}</span>`)}
+    <div class="scan-row">
+      <button type="button" class="btn" data-action="scan"${canScan() ? '' : ' hidden'}>Scan</button>
+      <input name="q" inputmode="numeric" maxlength="64" placeholder="Contestant number" aria-label="Contestant number">
+      <button class="btn btn-primary" type="submit">Find</button>
+    </div>
+  </form>
+  <div class="scanner" data-role="scanner" hidden>
+    <video playsinline muted aria-label="Camera preview"></video>
+    <button type="button" class="btn btn-block" data-action="scan-stop">Stop camera</button>
+  </div>
+  <div data-role="result"></div>
+  <section class="card">
+    <h2>Recent check-ins</h2>
+    <p class="muted small under-heading">${esc(session.label)} · ${esc(fmtDay(session.starts_at, tz))}</p>
+    <ul class="list" data-role="recent">${recentHtml(recent.checkins, tz)}</ul>
+  </section>`;
+}
+
+export function mountCheckin(root, p, ctx) {
+  const result = root.querySelector('[data-role=result]');
+  const input = root.querySelector('input[name=q]');
+  const select = root.querySelector('select[name=session_id]');
+  const scanner = createScanner();
+  ctx.onLeave(() => scanner.stop());
+  let current = null;
+
+  const sessionId = () => Number(select.value);
+  const currentSession = () => ctx.boot.sessions.find((s) => s.id === sessionId());
+  const focusInput = () => input.focus();
+
+  const refreshRecent = async () => {
+    try {
+      const data = await api('GET', `/staff/checkins?session_id=${sessionId()}`, undefined, { staff: true });
+      root.querySelector('[data-role=recent]').innerHTML = recentHtml(data.checkins, ctx.tz());
+    } catch (err) {
+      toast(err.message, 'danger');
+    }
+  };
+
+  const showDancer = async (dancer, notice = '') => {
+    const data = await api('GET', `/staff/dancers/${dancer.id}`, undefined, { staff: true });
+    const session = currentSession();
+    const checkin = data.dancer.checkins.find((c) => c.session_id === session.id);
+    result.innerHTML = `
+      <div class="card dancer-card">
+        <div class="row">
+          <div><p class="eyebrow">Contestant</p><div class="big-number">#${data.dancer.number}</div><h2>${esc(data.dancer.name)}</h2>
+          <p class="muted">${esc(data.dancer.category.name)}${data.dancer.affiliation ? ' · ' + esc(data.dancer.affiliation) : ''} · <span class="pts">${data.dancer.points} pts</span></p></div>
+          <a class="btn btn-sm" href="#/staffdancer/${data.dancer.id}">Record</a>
+        </div>
+        <div data-role="state">${checkinStateHtml(data.dancer, session, checkin, ctx.tz(), notice)}</div>
+      </div>`;
+  };
+
+  // Accepts a contestant number, a pass code (PWH1-D-12) or the link a phone
+  // camera reads off a pass. A campsite code is turned away with a pointer.
+  const lookup = async (raw) => {
+    const text = String(raw || '').trim();
+    const hit = parseQr(text);
+    if (hit && hit.kind === 'campsite') {
+      result.innerHTML = alertBox('warn', 'That code is a campsite pass. Campsites are checked in under <a href="#/staffcamps">Campsites</a>.');
+      input.value = '';
+      focusInput();
+      return;
+    }
+    const number = hit ? String(hit.number) : text;
+    if (!/^\d{1,6}$/.test(number)) {
+      result.innerHTML = alertBox('warn', 'Enter a contestant number.');
+      return;
+    }
+    try {
+      const data = await api('GET', `/staff/dancers?q=${encodeURIComponent(number)}`, undefined, { staff: true });
+      const dancer = data.dancers.find((d) => d.number === Number(number));
+      if (!dancer) {
+        result.innerHTML = alertBox('warn', `<strong>No dancer has number ${esc(number)}.</strong> <a href="#/staffroster/${encodeURIComponent(number)}">Register this dancer</a>`);
+        return;
+      }
+      current = dancer;
+      await showDancer(dancer);
+    } catch (err) {
+      result.innerHTML = errorHtml(err);
+    }
+  };
+
+  bind(root, ctx.signal, {
+    submit: {
+      find: (form) => lookup(form.querySelector('input[name=q]').value),
+    },
+    click: {
+      ...checkinHandlers(sessionId, async (data, err) => {
+        if (data) {
+          result.innerHTML = `<div class="result result-ok" role="status"><div class="result-icon" aria-hidden="true">✓</div><h2>Checked in</h2><p>#${data.dancer.number} ${esc(data.dancer.name)}${data.points_awarded ? ` · +${data.points_awarded} points` : ''}</p>${data.checkin.forced ? '<p class="small">Outside the check-in window</p>' : ''}</div>`;
+          input.value = '';
+          focusInput();
+          ctx.after(8000, () => {
+            const box = result.firstElementChild;
+            if (box && box.classList.contains('result-ok')) result.innerHTML = '';
+          });
+        } else if (err && current) {
+          await showDancer(current, err.code === 'already_checked_in' ? '' : err.message);
+        }
+        await refreshRecent();
+      }),
+      scan: async () => {
+        const panel = root.querySelector('[data-role=scanner]');
+        panel.hidden = false;
+        await scanner.start(
+          panel.querySelector('video'),
+          (hit) => {
+            panel.hidden = true;
+            if (hit.kind === 'dancer') lookup(String(hit.number));
+            else toast('That code is a campsite pass, not a dancer pass.');
+          },
+          (err) => {
+            panel.hidden = true;
+            toast(cameraMessage(err), 'danger');
+          }
+        );
+      },
+      'scan-stop': () => {
+        scanner.stop();
+        root.querySelector('[data-role=scanner]').hidden = true;
+      },
+    },
+    change: {
+      session: () => {
+        store.set('session', sessionId());
+        ctx.refresh();
+      },
+    },
+  });
+  // The desk stays open for hours. Every half minute, and whenever the staff
+  // member comes back from another app, the session status and the recent list
+  // are brought up to date. The dancer on screen is kept: only a dancer whose
+  // check-in state changed with the session is redrawn.
+  let shownStatus = currentSession() ? currentSession().status : null;
+  const refreshLive = async () => {
+    try {
+      await ctx.bootstrap(true);
+    } catch {
+      return; // the next tick, or the next action, reports the problem
+    }
+    const session = currentSession();
+    if (!session) return;
+    const hint = root.querySelector('[data-role=session-hint]');
+    if (hint) hint.innerHTML = `${windowText(session, ctx.tz())} · ${statusChip(session.status)}`;
+    if (current && shownStatus !== session.status) await showDancer(current);
+    shownStatus = session.status;
+    await refreshRecent();
+  };
+  ctx.onVisible(refreshLive);
+  ctx.every(30000, refreshLive);
+  // A pass scanned with the phone's own camera opens this page with the code.
+  if (ctx.scan) {
+    const hit = parseQr(ctx.scan);
+    input.value = hit ? (hit.kind === 'dancer' ? String(hit.number) : hit.code) : ctx.scan.slice(0, 64);
+    lookup(ctx.scan);
+  } else if (!window.matchMedia('(pointer: coarse)').matches) focusInput();
+}
+
+// ---------------------------------------------------------------- roster ----
+
+function rosterRow(d, showCheckin) {
+  return `<li><a class="row" href="#/staffdancer/${d.id}"><div><strong>#${d.number}</strong> ${esc(d.name)}<div class="muted small">${esc(d.category)}${d.affiliation ? ' · ' + esc(d.affiliation) : ''}</div></div><span class="col right">${d.status !== 'active' ? '<span class="chip chip-danger">Withdrawn</span>' : ''}${showCheckin && d.checked_in ? '<span class="chip chip-ok">Checked in</span>' : ''}</span></a></li>`;
+}
+
+async function fetchRoster(f) {
+  const params = new URLSearchParams();
+  if (f.q) params.set('q', f.q);
+  if (f.session_id) params.set('session_id', f.session_id);
+  params.set('status', f.status || 'active');
+  const data = await api('GET', `/staff/dancers?${params}`, undefined, { staff: true });
+  return data.dancers;
+}
+
+function addDancerForm(boot, number) {
+  return `
+  <form id="add-form" class="card form" data-form="add"${number ? '' : ' hidden'}>
+    <h2>Register a dancer</h2>
+    <div class="grid2">
+      ${field('Contestant number (optional)', `<input name="number" inputmode="numeric" pattern="[0-9]*" maxlength="6" value="${number ? esc(number) : ''}" placeholder="Next free">`)}
+      ${field('Mobile phone', '<input name="phone" type="tel" inputmode="tel" minlength="7" maxlength="20">')}
+    </div>
+    <div class="grid2">
+      ${field('First name', '<input name="first_name" required maxlength="60">')}
+      ${field('Last name', '<input name="last_name" required maxlength="60">')}
+    </div>
+    ${categorySelect(boot.categories, '')}
+    ${field('Nation, organization or drum (optional)', '<input name="affiliation" maxlength="80">')}
+    <button class="btn btn-primary" type="submit">Register dancer</button>
+  </form>`;
+}
+
+export async function renderRoster(p, ctx) {
+  const boot = await ctx.bootstrap();
+  const tz = boot.event.tz;
+  const f = store.get('rosterFilter', null) || { q: '', session_id: '', status: 'active' };
+  const list = await fetchRoster(f);
+  return `
+  ${staffNav('staffroster')}
+  <h1>Dancers</h1>
+  <form class="filters" data-form="filter" role="search" autocomplete="off">
+    <input name="q" data-input="filter" placeholder="Name, number or category" aria-label="Search dancers" value="${esc(f.q)}">
+    <select name="session_id" data-change="filter" aria-label="Filter by session"><option value="">All sessions</option>${boot.sessions.map((s) => `<option value="${s.id}"${String(s.id) === String(f.session_id) ? ' selected' : ''}>${esc(s.label)} · ${esc(fmtDay(s.starts_at, tz))}</option>`).join('')}</select>
+    <select name="status" data-change="filter" aria-label="Filter by status"><option value="active"${f.status === 'active' ? ' selected' : ''}>Active</option><option value="withdrawn"${f.status === 'withdrawn' ? ' selected' : ''}>Withdrawn</option><option value="all"${f.status === 'all' ? ' selected' : ''}>All</option></select>
+  </form>
+  <p class="muted small" data-role="count">${list.length} dancer${list.length === 1 ? '' : 's'}</p>
+  <ul class="list card" data-role="list">${list.length ? list.map((d) => rosterRow(d, !!f.session_id)).join('') : '<li class="muted">No dancers match.</li>'}</ul>
+  <button class="btn btn-block" data-action="add" aria-expanded="${p ? 'true' : 'false'}" aria-controls="add-form">${p ? 'Hide the registration form' : 'Register a dancer'}</button>
+  ${addDancerForm(boot, p)}`;
+}
+
+export function mountRoster(root, p, ctx) {
+  const f = store.get('rosterFilter', null) || { q: '', session_id: '', status: 'active' };
+  const listNode = root.querySelector('[data-role=list]');
+  const countNode = root.querySelector('[data-role=count]');
+  const reload = async () => {
+    try {
+      const list = await fetchRoster(f);
+      listNode.innerHTML = list.length ? list.map((d) => rosterRow(d, !!f.session_id)).join('') : '<li class="muted">No dancers match.</li>';
+      countNode.textContent = `${list.length} dancer${list.length === 1 ? '' : 's'}`;
+    } catch (err) {
+      toast(err.message, 'danger');
+    }
+  };
+  const onFilter = debounce(reload, 250);
+  bind(root, ctx.signal, {
+    input: {
+      filter: (el) => {
+        f.q = el.value.trim();
+        store.set('rosterFilter', f);
+        onFilter();
+      },
+    },
+    change: {
+      filter: () => {
+        const form = root.querySelector('[data-form=filter]');
+        f.q = form.q.value.trim();
+        f.session_id = form.session_id.value;
+        f.status = form.status.value === 'all' ? '' : form.status.value;
+        store.set('rosterFilter', f);
+        reload();
+      },
+    },
+    click: {
+      add: (btn) => {
+        const form = root.querySelector('#add-form');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+        btn.textContent = form.hidden ? 'Register a dancer' : 'Hide the registration form';
+        if (!form.hidden) form.querySelector('input[name=number]')?.focus();
+      },
+    },
+    submit: {
+      add: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = {
+          first_name: v.first_name,
+          last_name: v.last_name,
+          category_id: Number(v.category_id),
+          affiliation: v.affiliation,
+          phone: v.phone,
+        };
+        if (v.number) body.number = Number(v.number);
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/dancers', body, { staff: true }));
+          toast(`Registered #${data.dancer.number} ${data.dancer.name}`, 'ok');
+          ctx.invalidate();
+          ctx.navigate('staffdancer', data.dancer.id);
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+}
+
+// --------------------------------------------------------- dancer record ----
+
+function placeOptions(rules) {
+  return Object.entries(rules.places)
+    .filter(([, pts]) => pts > 0)
+    .map(([place, pts]) => `<option value="${place}">${ordinal(place)} place (+${pts})</option>`)
+    .join('');
+}
+
+export async function renderDancer(id, ctx) {
+  const boot = await ctx.bootstrap();
+  const tz = boot.event.tz;
+  const data = await api('GET', `/staff/dancers/${Number(id)}`, undefined, { staff: true });
+  const d = data.dancer;
+  const stored = Number(store.get('session', 0));
+  const session = boot.sessions.find((s) => s.id === stored) || boot.sessions.find((s) => s.id === boot.active_session_id) || boot.sessions[0];
+  const checkin = session ? d.checkins.find((c) => c.session_id === session.id) : null;
+  const statusLabel = d.status === 'active' ? 'Active' : 'Withdrawn';
+  return `
+  ${staffNav('staffroster')}
+  <p><a href="#/staffroster">&larr; All dancers</a></p>
+  <section class="card dancer-card">
+    <div class="row">
+      <div><p class="eyebrow">Contestant</p><div class="big-number">#${d.number}</div><h1>${esc(d.name)}</h1>
+      <p class="muted">${esc(d.category.name)}${d.affiliation ? ' · ' + esc(d.affiliation) : ''}</p>
+      <p><span class="chip">${d.points} pts</span> <span class="chip${d.status === 'active' ? ' chip-ok' : ' chip-danger'}">${statusLabel}</span></p></div>
+      <div class="qr" data-qr="${dancerPayload(d.number)}" data-qr-size="140"></div>
+    </div>
+    ${session ? '' : alertBox('warn', 'No Grand Entry sessions exist yet. Add one under Schedule before checking anyone in.')}
+    ${
+      session
+        ? `<h2>Check-in</h2>
+          <form class="form" data-form="session-pick">${field('Session', `<select name="session_id" data-change="session">${sessionOptions(boot.sessions, session.id, tz)}</select>`, windowText(session, tz))}</form>
+          <div data-role="state">${checkinStateHtml(d, session, checkin, tz)}</div>
+          <ul class="list">${d.checkins.map((c) => `<li><strong>${esc(c.label)}</strong> <span class="muted">· ${esc(fmtStamp(c.checked_at, tz))}${c.forced ? ' · forced' : ''}</span></li>`).join('')}</ul>`
+        : ''
+    }
+  </section>
+  <section class="card">
+    <h2>Record points</h2>
+    <form class="form" data-form="points">
+      <div class="grid2">
+        ${field('Session', `<select name="session_id">${boot.sessions.map((s) => `<option value="${s.id}"${s.id === (session ? session.id : '') ? ' selected' : ''}>${esc(s.label)} · ${esc(fmtDay(s.starts_at, tz))}</option>`).join('')}</select>`, 'Placements need the session they were danced in.')}
+        ${field('Placement', `<select name="place"><option value="">None</option>${placeOptions(boot.rules)}</select>`, 'Points come from the event rules.')}
+      </div>
+      <div class="grid2">
+        ${field('Or manual points', '<input name="points" type="number" step="1" min="-1000" max="1000" placeholder="e.g. 2 or -1">', 'Leave the placement empty to use this.')}
+        ${field('Note (optional)', '<input name="note" maxlength="120" placeholder="e.g. blanket special, judge correction">')}
+      </div>
+      <button class="btn btn-primary" type="submit">Record points</button>
+    </form>
+  </section>
+  <details class="card" open>
+    <summary><span>Points ledger</span><span class="muted small">${d.points} total</span></summary>
+    <ul class="list ledger">${ledgerRows(data.points, tz, { staff: true })}</ul>
+  </details>
+  <section class="card">
+    <h2>Registration details</h2>
+    <dl class="facts">
+      <div><dt>Phone</dt><dd>${esc(d.phone || 'Not given')}</dd></div>
+      <div><dt>Contestant number</dt><dd>#${d.number}</dd></div>
+      <div><dt>Status</dt><dd>${statusLabel}</dd></div>
+    </dl>
+    <div class="row actions">
+      <button class="btn" data-action="edit" aria-expanded="false" aria-controls="dancer-edit">Edit registration</button>
+      ${d.status === 'active' ? `<button class="btn btn-danger" data-action="withdraw" data-id="${d.id}">Withdraw</button>` : `<button class="btn btn-ok" data-action="restore" data-id="${d.id}">Restore to active</button>`}
+    </div>
+    <form id="dancer-edit" class="form" data-form="dancer-edit" hidden>
+      <div class="grid2">
+        ${field('First name', `<input name="first_name" required maxlength="60" value="${esc(d.first_name)}">`)}
+        ${field('Last name', `<input name="last_name" required maxlength="60" value="${esc(d.last_name)}">`)}
+      </div>
+      ${categorySelect(boot.categories, d.category.id)}
+      ${field('Nation, organization or drum', `<input name="affiliation" maxlength="80" value="${esc(d.affiliation || '')}">`)}
+      ${field('Mobile phone', `<input name="phone" type="tel" inputmode="tel" minlength="7" maxlength="20" value="${esc(d.phone || '')}">`)}
+      <div class="row actions"><button class="btn btn-primary" type="submit">Save changes</button><button class="btn btn-ghost" type="button" data-action="edit-close">Cancel</button></div>
+    </form>
+  </section>`;
+}
+
+export function mountDancer(root, id, ctx) {
+  const dancerId = Number(id);
+  const state = root.querySelector('[data-role=state]');
+  const select = root.querySelector('select[name=session_id]');
+  const sessionNow = () => ctx.boot.sessions.find((s) => s.id === Number(select.value));
+  const refreshState = async () => {
+    const data = await api('GET', `/staff/dancers/${dancerId}`, undefined, { staff: true });
+    const session = sessionNow();
+    const checkin = data.dancer.checkins.find((c) => c.session_id === session.id);
+    state.innerHTML = checkinStateHtml(data.dancer, session, checkin, ctx.tz());
+  };
+  bind(root, ctx.signal, {
+    click: {
+      ...checkinHandlers(
+        () => Number(select.value),
+        async () => ctx.refresh()
+      ),
+      edit: (btn) => {
+        const form = root.querySelector('#dancer-edit');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+      },
+      'edit-close': () => {
+        root.querySelector('#dancer-edit').hidden = true;
+        root.querySelector('[data-action=edit]')?.setAttribute('aria-expanded', 'false');
+      },
+      withdraw: async (btn) => {
+        if (!confirmAction('Withdraw this dancer? They drop out of the standings until restored.')) return;
+        try {
+          await busy(btn, () => api('PATCH', `/staff/dancers/${dancerId}`, { status: 'withdrawn' }, { staff: true }));
+          toast('Dancer withdrawn');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+      restore: async (btn) => {
+        try {
+          await busy(btn, () => api('PATCH', `/staff/dancers/${dancerId}`, { status: 'active' }, { staff: true }));
+          toast('Dancer restored', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+      reverse: async (btn) => {
+        if (!confirmAction('Reverse this points entry? An opposite entry is added; nothing is deleted.')) return;
+        try {
+          await busy(btn, () => api('DELETE', `/staff/points/${btn.dataset.id}`, undefined, { staff: true }));
+          toast('Points reversed');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+    },
+    change: {
+      session: async (el) => {
+        store.set('session', Number(el.value));
+        const hint = el.closest('.field').querySelector('.hint');
+        if (hint) hint.textContent = windowText(sessionNow(), ctx.tz());
+        await refreshState();
+      },
+    },
+    submit: {
+      points: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = { subject_type: 'dancer', subject_id: dancerId };
+        if (v.place) {
+          body.place = Number(v.place);
+          body.session_id = Number(v.session_id);
+        } else if (v.points) {
+          body.reason = 'manual';
+          body.points = Number(v.points);
+        } else {
+          return showFormError(form, { message: 'Choose a placement or enter manual points.' });
+        }
+        if (v.note) body.note = v.note;
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/points', body, { staff: true }));
+          toast(`Recorded ${data.entry.points > 0 ? '+' : ''}${data.entry.points} points`, 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      'dancer-edit': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          await busy(form.querySelector('[type=submit]'), () =>
+            api(
+              'PATCH',
+              `/staff/dancers/${dancerId}`,
+              { first_name: v.first_name, last_name: v.last_name, category_id: Number(v.category_id), affiliation: v.affiliation, phone: v.phone },
+              { staff: true }
+            )
+          );
+          toast('Registration updated', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+}
+
+// ---------------------------------------------------------------- points ----
+
+let placementDancers = [];
+
+export async function renderPoints(p, ctx) {
+  const [boot, standings] = await Promise.all([ctx.bootstrap(), api('GET', '/standings')]);
+  const tz = boot.event.tz;
+  const first = boot.categories.find((c) => !c.archived);
+  const sections = standings.categories.filter((s) => s.rows.length > 0);
+  // Standings rows carry the category each active dancer competes in.
+  placementDancers = standings.categories.flatMap((s) => s.rows.map((r) => ({ ...r, category_id: s.category.id })));
+  return `
+  ${staffNav('staffpoints')}
+  <h1>Points &amp; standings</h1>
+  <section class="card">
+    <h2>Record a placement</h2>
+    <form class="form" data-form="place">
+      <div class="grid2">
+        ${field('Session', `<select name="session_id">${sessionOptions(boot.sessions, boot.active_session_id, tz)}</select>`)}
+        ${field('Category', `<select name="category_id" data-change="cat">${boot.categories.filter((c) => !c.archived).map((c) => `<option value="${c.id}"${c.id === first?.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select>`)}
+      </div>
+      ${field('Dancer', `<select name="dancer_id" data-role="dancers"></select>`)}
+      <div class="grid2">
+        ${field('Placement', `<select name="place">${placeOptions(boot.rules)}</select>`, 'Points follow the event rules.')}
+        ${field('Note (optional)', '<input name="note" maxlength="120">')}
+      </div>
+      <button class="btn btn-primary" type="submit">Record placement</button>
+    </form>
+  </section>
+  <h2>Standings</h2>
+  ${sections.map((s, i) => `<details class="card"${i === 0 ? ' open' : ''}><summary><span>${esc(s.category.name)}</span><span class="muted small">${s.rows.length} dancer${s.rows.length === 1 ? '' : 's'}</span></summary><div class="table-wrap"><table class="table"><thead><tr><th scope="col">Rank</th><th scope="col">Dancer</th><th scope="col" class="num">Check-ins</th><th scope="col" class="num">Points</th></tr></thead><tbody>${s.rows.map((r) => `<tr><td>${r.rank ?? ''}</td><td><a href="#/staffdancer/${r.id}">#${r.number} ${esc(r.name)}</a></td><td class="num">${r.checkins}</td><td class="num"><strong>${r.points}</strong></td></tr>`).join('')}</tbody></table></div></details>`).join('') || emptyBox('No contest points recorded yet.')}
+  <p class="footnote">Open a dancer's record to reverse an entry.</p>`;
+}
+
+export function mountPoints(root, p, ctx) {
+  const fill = () => {
+    const categoryId = Number(root.querySelector('select[name=category_id]').value);
+    const rows = placementDancers
+      .filter((d) => d.category_id === categoryId)
+      .sort((a, b) => a.number - b.number);
+    root.querySelector('[data-role=dancers]').innerHTML = rows.length
+      ? rows.map((d) => `<option value="${d.id}">#${d.number} ${esc(d.name)}</option>`).join('')
+      : '<option value="">No active dancers in this category</option>';
+  };
+  fill();
+  bind(root, ctx.signal, {
+    change: { cat: fill },
+    submit: {
+      place: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        if (!v.dancer_id) return showFormError(form, { message: 'This category has no active dancers yet.' });
+        const dancer = placementDancers.find((d) => d.id === Number(v.dancer_id));
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () =>
+            api(
+              'POST',
+              '/staff/points',
+              { subject_type: 'dancer', subject_id: Number(v.dancer_id), place: Number(v.place), session_id: Number(v.session_id), note: v.note },
+              { staff: true }
+            )
+          );
+          toast(`${ordinal(v.place)} place for #${dancer ? dancer.number : ''} ${dancer ? dancer.name : ''} · +${data.entry.points} points`, 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+};
+
+// --------------------------------------------------------------- royalty ----
+
+const ROYALTY_REASONS = [
+  ['attendance', 'Attendance'],
+  ['participation', 'Participation'],
+  ['platform', 'Platform contest'],
+  ['manual', 'Manual adjustment'],
+];
+
+export async function renderRoyalty(p, ctx) {
+  const [boot, data] = await Promise.all([ctx.bootstrap(), api('GET', '/staff/royalty', undefined, { staff: true })]);
+  const tz = boot.event.tz;
+  return `
+  ${staffNav('staffroyalty')}
+  <h1>Royalty</h1>
+  <p class="lead">Candidates for Princess, Queen, Brave or King. Points follow the same ledger as dancers; the public standings page shows the running order.</p>
+  <section class="card">
+    <h2>Add a candidate</h2>
+    <form class="form" data-form="royalty-add">
+      ${field('Name', '<input name="name" required maxlength="60">')}
+      <div class="grid2">
+        ${field('Title (optional)', '<input name="title" maxlength="60" placeholder="e.g. Princess, Queen, Brave">')}
+        ${field('Division (optional)', '<input name="division" maxlength="40" placeholder="e.g. Jr. Princess, Women\'s">')}
+      </div>
+      ${field('Contestant number (optional)', '<input name="number" inputmode="numeric" pattern="[0-9]*" maxlength="5">')}
+      <button class="btn btn-primary" type="submit">Add candidate</button>
+    </form>
+  </section>
+  <ul class="list card">
+    ${
+      data.royalty.length
+        ? data.royalty
+            .map(
+              (r) => `
+      <li>
+        <div class="row">
+          <div><strong>${r.number ? '#' + r.number + ' ' : ''}${esc(r.name)}</strong>${r.status !== 'active' ? ' <span class="chip chip-danger">Withdrawn</span>' : ` <span class="chip${r.rank ? ' chip-ok' : ''}">${r.rank ? 'Rank #' + r.rank : 'No rank yet'}</span>`}<div class="muted small">${esc(r.title || '')}${r.division ? ' · ' + esc(r.division) : ''} · ${r.points} pts</div></div>
+          <button class="btn btn-sm" data-action="royalty-toggle" data-id="${r.id}">${r.status === 'active' ? 'Withdraw' : 'Restore'}</button>
+        </div>
+        <form class="form" data-form="royalty-points" data-id="${r.id}">
+          <div class="grid2">
+            <select name="reason" aria-label="Reason">${ROYALTY_REASONS.map(([k, label]) => `<option value="${k}">${label}</option>`).join('')}</select>
+            <input name="points" type="number" step="1" min="-1000" max="1000" value="1" required aria-label="Points">
+          </div>
+          ${field('Session (optional)', `<select name="session_id"><option value="">None</option>${sessionOptions(boot.sessions, null, tz)}</select>`)}
+          ${field('Note (optional)', '<input name="note" maxlength="120">')}
+          <button class="btn btn-primary" type="submit">Record points</button>
+        </form>
+      </li>`
+            )
+            .join('')
+        : '<li class="muted">No candidates yet. Add the first one above.</li>'
+    }
+  </ul>`;
+}
+
+export function mountRoyalty(root, p, ctx) {
+  bind(root, ctx.signal, {
+    submit: {
+      'royalty-add': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = { name: v.name, title: v.title, division: v.division };
+        if (v.number) body.number = Number(v.number);
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/royalty', body, { staff: true }));
+          toast('Candidate added', 'ok');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      'royalty-points': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = { subject_type: 'royalty', subject_id: Number(form.dataset.id), reason: v.reason, points: Number(v.points) };
+        if (v.session_id) body.session_id = Number(v.session_id);
+        if (v.note) body.note = v.note;
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/points', body, { staff: true }));
+          toast(`Recorded ${data.entry.points > 0 ? '+' : ''}${data.entry.points} points`, 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+    click: {
+      'royalty-toggle': async (btn) => {
+        const current = btn.textContent.trim() === 'Withdraw';
+        try {
+          await busy(btn, () => api('PATCH', `/staff/royalty/${btn.dataset.id}`, { status: current ? 'withdrawn' : 'active' }, { staff: true }));
+          toast(current ? 'Candidate withdrawn' : 'Candidate restored', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+    },
+  });
+}
+
+// -------------------------------------------------------------- campsites ----
+
+const CAMP_TABS = [
+  ['registered', 'Waiting'],
+  ['checked_in', 'Checked in'],
+  ['departed', 'Checked out'],
+  ['cancelled', 'Cancelled'],
+];
+
+function campRow(c, tz) {
+  const status = CAMP_STATUS[c.status] || ['Registered', 'chip-info'];
+  let actions = '';
+  if (c.status === 'registered') {
+    actions = `<button class="btn btn-sm btn-ok" data-action="camp-checkin" data-id="${c.id}">Check in</button><button class="btn btn-sm" data-action="camp-cancel" data-id="${c.id}">Cancel</button>`;
+  } else if (c.status === 'checked_in') {
+    actions = `<button class="btn btn-sm" data-action="camp-checkout" data-id="${c.id}">Check out</button>`;
+  } else {
+    actions = `<button class="btn btn-sm" data-action="camp-reopen" data-id="${c.id}">Reopen</button>`;
+  }
+  return `<li>
+    <div class="row">
+      <div>
+        <strong class="mono">${esc(c.code)}</strong> ${esc(c.lead_name)} <span class="chip ${status[1]}">${status[0]}</span>
+        <div class="muted small">${c.party_size} ${c.party_size === 1 ? 'person' : 'people'} · ${esc(UNITS[c.unit_type] || c.unit_type)}${c.unit_detail ? ' · ' + esc(c.unit_detail) : ''}${c.power ? ' · needs power' : ''} · arrives ${esc(fmtDay(c.arrival_date + 'T12:00:00Z', tz))}</div>
+        ${c.spot ? `<div class="small">Spot <strong>${esc(c.spot)}</strong></div>` : ''}
+        ${c.notes ? `<div class="small">${esc(c.notes)}</div>` : ''}
+      </div>
+      <span class="col right">${actions}</span>
+    </div>
+  </li>`;
+}
+
+export async function renderCamps(p, ctx) {
+  const boot = await ctx.bootstrap();
+  const data = await api('GET', '/staff/campsites', undefined, { staff: true });
+  campList = data.campsites;
+  const counts = {};
+  for (const c of campList) counts[c.status] = (counts[c.status] || 0) + 1;
+  campScan = null;
+  if (ctx.scan) {
+    const hit = parseQr(ctx.scan);
+    campScan = hit ? (hit.kind === 'campsite' ? hit.code : '') : ctx.scan.slice(0, 64);
+  }
+  let tab = campTab();
+  const q = campScan || store.get('campQ', '');
+  return `
+  ${staffNav('staffcamps')}
+  <h1>Campsites</h1>
+  <form class="filters" data-form="camp-filter" role="search" autocomplete="off">
+    <input name="q" data-input="camp-filter" placeholder="Code, name or spot" aria-label="Search campsites" value="${esc(q)}">
+  </form>
+  <div class="tabs" role="tablist" aria-label="Campsite status">${CAMP_TABS.map(([key, label]) => `<button type="button" role="tab" data-action="camp-tab" data-tab="${key}" aria-selected="${tab === key}">${label} <span class="muted">${counts[key] || 0}</span></button>`).join('')}</div>
+  <ul class="list card" data-role="camp-list"></ul>
+  <p class="footnote">Check-in asks for a spot number or name; leave it blank to fill in later with Edit.</p>`;
+}
+
+let campList = [];
+let campTabTouched = false;
+// A campsite pass scanned with the phone camera narrows the list to that one
+// campsite until staff type in the search or pick a tab.
+let campScan = null;
+
+// The tab in use: the scanned campsite's, else the remembered one. A
+// remembered tab with no rows would open on an empty list, so until staff pick
+// a tab on this page, fall back to the first one that has campsites.
+function campTab() {
+  const target = campScan ? campList.find((c) => c.code === campScan) : null;
+  if (target) return target.status;
+  const remembered = store.get('campTab', 'registered');
+  if (campTabTouched || campList.some((c) => c.status === remembered)) return remembered;
+  const first = CAMP_TABS.find(([key]) => campList.some((c) => c.status === key));
+  return first ? first[0] : remembered;
+}
+
+function paintCampTabs(root) {
+  const counts = {};
+  for (const c of campList) counts[c.status] = (counts[c.status] || 0) + 1;
+  for (const b of root.querySelectorAll('[data-action=camp-tab]')) {
+    const n = b.querySelector('span');
+    if (n) n.textContent = counts[b.dataset.tab] || 0;
+  }
+}
+
+function paintCamps(root, ctx) {
+  paintCampTabs(root);
+  const tab = campTab();
+  const q = (campScan || store.get('campQ', '') || '').toLowerCase();
+  const rows = campList.filter((c) => c.status === tab && (!q || `${c.code} ${c.lead_name} ${c.spot || ''}`.toLowerCase().includes(q)));
+  const empty = campScan && !campList.some((c) => c.code === campScan) ? `<li class="muted">No campsite has code ${esc(campScan)}.</li>` : '<li class="muted">No campsites here.</li>';
+  root.querySelector('[data-role=camp-list]').innerHTML = rows.length ? rows.map((c) => campRow(c, ctx.tz())).join('') : empty;
+  for (const b of root.querySelectorAll('[data-action=camp-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+}
+
+export function mountCamps(root, p, ctx) {
+  paintCamps(root, ctx);
+  const act = async (id, action, body) => {
+    try {
+      await api('POST', `/staff/campsites/${id}/${action}`, body || {}, { staff: true });
+      return true;
+    } catch (err) {
+      toast(err.message, 'danger');
+      return false;
+    }
+  };
+  bind(root, ctx.signal, {
+    input: {
+      'camp-filter': (el) => {
+        campScan = null;
+        store.set('campQ', el.value.trim());
+        paintCamps(root, ctx);
+      },
+    },
+    click: {
+      'camp-tab': (btn) => {
+        campScan = null;
+        campTabTouched = true;
+        store.set('campTab', btn.dataset.tab);
+        for (const b of root.querySelectorAll('[data-action=camp-tab]')) b.setAttribute('aria-selected', String(b === btn));
+        paintCamps(root, ctx);
+      },
+      'camp-checkin': async (btn) => {
+        const c = campList.find((x) => x.id === Number(btn.dataset.id));
+        const spot = window.prompt(`Spot for ${c.code} (${c.lead_name}). Leave blank if unknown.`, c.spot || '');
+        if (spot === null) return;
+        if (await act(c.id, 'checkin', { spot: spot.trim() })) {
+          Object.assign(c, { status: 'checked_in', spot: spot.trim() });
+          toast(`${c.code} checked in${spot.trim() ? ' at ' + spot.trim() : ''}`, 'ok');
+          paintCamps(root, ctx);
+        }
+      },
+      'camp-checkout': async (btn) => {
+        const c = campList.find((x) => x.id === Number(btn.dataset.id));
+        if (!confirmAction(`Check ${c.code} (${c.lead_name}) out of the campground?`)) return;
+        if (await act(c.id, 'checkout')) {
+          c.status = 'departed';
+          toast(`${c.code} checked out`);
+          paintCamps(root, ctx);
+        }
+      },
+      'camp-cancel': async (btn) => {
+        const c = campList.find((x) => x.id === Number(btn.dataset.id));
+        if (!confirmAction(`Cancel the campsite registration for ${c.lead_name} (${c.code})?`)) return;
+        if (await act(c.id, 'cancel')) {
+          c.status = 'cancelled';
+          toast('Campsite registration cancelled');
+          paintCamps(root, ctx);
+        }
+      },
+      'camp-reopen': async (btn) => {
+        const c = campList.find((x) => x.id === Number(btn.dataset.id));
+        if (await act(c.id, 'reopen')) {
+          c.status = 'registered';
+          toast(`${c.code} is waiting again`, 'ok');
+          paintCamps(root, ctx);
+        }
+      },
+    },
+  });
+}
+
+// --------------------------------------------------------------- schedule ----
+
+function sessionRow(s, tz) {
+  return `<li>
+    <div class="row">
+      <div><strong>${esc(s.label)}</strong>${s.archived ? ' <span class="chip">Archived</span>' : ''}<div class="muted small">${esc(fmtDay(s.date + 'T12:00:00Z', tz))} · Grand Entry ${esc(fmtClock(s.grand_entry))}${s.notes ? ' · ' + esc(s.notes) : ''}</div></div>
+      <span class="col right"><button class="btn btn-sm" data-action="session-edit" data-id="${s.id}" aria-expanded="false">Edit</button>${
+        s.archived
+          ? `<button class="btn btn-sm btn-ok" data-action="session-restore" data-id="${s.id}">Restore</button>`
+          : `<button class="btn btn-sm" data-action="session-remove" data-id="${s.id}">Remove</button>`
+      }</span>
+    </div>
+    <form class="form" data-form="session-form" data-id="${s.id}" hidden>
+      <div class="grid2">
+        ${field('Label', `<input name="label" required maxlength="60" value="${esc(s.label)}">`)}
+        ${field('Notes (optional)', `<input name="notes" maxlength="200" value="${esc(s.notes || '')}">`)}
+      </div>
+      <div class="grid2">
+        ${field('Day', `<input name="date" type="date" required value="${s.date}">`)}
+        ${field('Grand Entry time', `<input name="grand_entry" type="time" required value="${s.grand_entry}">`, 'In the event time zone.')}
+      </div>
+      <button class="btn btn-primary" type="submit">Save session</button>
+    </form>
+  </li>`;
+}
+
+export async function renderScheduleAdmin(p, ctx) {
+  const data = await api('GET', '/staff/event', undefined, { staff: true });
+  const tz = data.event.tz;
+  return `
+  ${staffNav('staffschedule')}
+  <h1>Schedule</h1>
+  <p class="lead">Grand Entry sessions. Check-in opens and closes around each start time (see Settings).</p>
+  <section class="card">
+    <h2>Add a session</h2>
+    <form class="form" data-form="session-add">
+      ${field('Label', '<input name="label" required maxlength="60" placeholder="e.g. Afternoon Session, Saturday Evening">')}
+      <div class="grid2">
+        ${field('Day', `<input name="date" type="date" required value="${data.event.start_date}">`)}
+        ${field('Grand Entry time', '<input name="grand_entry" type="time" required value="13:00">', 'In the event time zone.')}
+      </div>
+      ${field('Notes (optional)', '<input name="notes" maxlength="200">')}
+      <button class="btn btn-primary" type="submit">Add session</button>
+    </form>
+  </section>
+  <ul class="list card">${data.sessions.map((s) => sessionRow(s, tz)).join('') || '<li class="muted">No sessions yet.</li>'}</ul>`;
+}
+
+export function mountScheduleAdmin(root, p, ctx) {
+  const toggle = (btn) => {
+    const form = btn.closest('li').querySelector('[data-form=session-form]');
+    form.hidden = !form.hidden;
+    btn.setAttribute('aria-expanded', String(!form.hidden));
+  };
+  bind(root, ctx.signal, {
+    click: {
+      'session-edit': toggle,
+      'session-remove': async (btn) => {
+        if (!confirmAction('Remove this session? If it has check-ins or points it is archived instead of deleted.')) return;
+        try {
+          const data = await api('DELETE', `/staff/sessions/${btn.dataset.id}`, undefined, { staff: true });
+          toast(data.archived ? 'Session archived (it has history)' : 'Session deleted');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+      'session-restore': async (btn) => {
+        try {
+          await api('PATCH', `/staff/sessions/${btn.dataset.id}`, { archived: false }, { staff: true });
+          toast('Session restored', 'ok');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+    },
+    submit: {
+      'session-add': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/sessions', { label: v.label, date: v.date, grand_entry: v.grand_entry, notes: v.notes }, { staff: true }));
+          toast('Session added', 'ok');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      'session-form': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          await busy(form.querySelector('[type=submit]'), () =>
+            api('PATCH', `/staff/sessions/${form.dataset.id}`, { label: v.label, date: v.date, grand_entry: v.grand_entry, notes: v.notes }, { staff: true })
+          );
+          toast('Session saved', 'ok');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+}
+
+// -------------------------------------------------------------- categories ----
+
+export async function renderCategories(p, ctx) {
+  const data = await api('GET', '/staff/event', undefined, { staff: true });
+  return `
+  ${staffNav('staffcategories')}
+  <h1>Categories</h1>
+  <p class="lead">Contest categories dancers register into. A category that already has dancers is archived, never deleted.</p>
+  <section class="card">
+    <h2>Add a category</h2>
+    <form class="form" data-form="category-add">
+      <div class="grid2">
+        ${field('Age group', '<input name="age_group" required minlength="2" maxlength="40" placeholder="e.g. Adult (18-54)">')}
+        ${field('Division', '<input name="division" required minlength="2" maxlength="40" placeholder="e.g. Women\'s">')}
+      </div>
+      ${field('Style', '<input name="style" required minlength="2" maxlength="40" placeholder="e.g. Jingle Dress">')}
+      ${field('Name (optional)', '<input name="name" maxlength="40" placeholder="Defaults to age group, division and style">', 'Shown on the pass and in standings.')}
+      <button class="btn btn-primary" type="submit">Add category</button>
+    </form>
+  </section>
+  <ul class="list card">
+    ${data.categories.map((c) => `<li>
+      <div class="row">
+        <div><strong>${esc(c.name)}</strong>${c.archived ? ' <span class="chip">Archived</span>' : ''}<div class="muted small">${esc(c.age_group)} · ${esc(c.division)} · ${esc(c.style)}</div></div>
+        <span class="col right"><button class="btn btn-sm" data-action="cat-edit" data-id="${c.id}" aria-expanded="false">Edit</button>${
+          c.archived
+            ? `<button class="btn btn-sm btn-ok" data-action="cat-restore" data-id="${c.id}">Restore</button>`
+            : `<button class="btn btn-sm" data-action="cat-remove" data-id="${c.id}">Archive</button>`
+        }</span>
+      </div>
+      <form class="form" data-form="category-form" data-id="${c.id}" hidden>
+        <div class="grid2">
+          ${field('Age group', `<input name="age_group" required minlength="2" maxlength="40" value="${esc(c.age_group)}">`)}
+          ${field('Division', `<input name="division" required minlength="2" maxlength="40" value="${esc(c.division)}">`)}
+        </div>
+        ${field('Style', `<input name="style" required minlength="2" maxlength="40" value="${esc(c.style)}">`)}
+        ${field('Name (optional)', `<input name="name" maxlength="40" value="${esc(c.name)}">`, 'Blank resets it to age group, division and style.')}
+        <button class="btn btn-primary" type="submit">Save category</button>
+      </form>
+    </li>`).join('')}
+  </ul>`;
+}
+
+export function mountCategories(root, p, ctx) {
+  const save = async (path, method, body, form) => {
+    clearFormError(form);
+    try {
+      await busy(form.querySelector('[type=submit]'), () => api(method, path, body, { staff: true }));
+      toast('Saved', 'ok');
+      ctx.invalidate();
+      ctx.refresh();
+    } catch (err) {
+      showFormError(form, err);
+    }
+  };
+  const categoryBody = (v) => {
+    const name = v.name || `${v.age_group.split(' (')[0]} ${v.division} ${v.style}`;
+    return { age_group: v.age_group, division: v.division, style: v.style, name };
+  };
+  bind(root, ctx.signal, {
+    click: {
+      'cat-edit': (btn) => {
+        const form = btn.closest('li').querySelector('[data-form=category-form]');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+      },
+      'cat-remove': async (btn) => {
+        if (!confirmAction('Archive this category? Dancers already in it keep their records.')) return;
+        try {
+          const data = await api('DELETE', `/staff/categories/${btn.dataset.id}`, undefined, { staff: true });
+          toast(data.archived ? 'Category archived' : 'Category deleted');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+      'cat-restore': async (btn) => {
+        try {
+          await api('PATCH', `/staff/categories/${btn.dataset.id}`, { archived: false }, { staff: true });
+          toast('Category restored', 'ok');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+    },
+    submit: {
+      'category-add': (form) => save('/staff/categories', 'POST', categoryBody(formValues(form)), form),
+      'category-form': (form) => save(`/staff/categories/${form.dataset.id}`, 'PATCH', categoryBody(formValues(form)), form),
+    },
+  });
+}
+
+// --------------------------------------------------------------- settings ----
+
+export async function renderSettings(p, ctx) {
+  const [data, audit] = await Promise.all([api('GET', '/staff/event', undefined, { staff: true }), api('GET', '/staff/audit?limit=40', undefined, { staff: true })]);
+  const ev = data.event;
+  const rules = ev.rules;
+  const places = Object.keys(rules.places);
+  const maxPlace = Math.max(5, ...places.map(Number));
+  return `
+  ${staffNav('staffsettings')}
+  <h1>Settings</h1>
+  <section class="card">
+    <h2>Event</h2>
+    <form class="form" data-form="event">
+      ${field('Event name', `<input name="name" required maxlength="80" value="${esc(ev.name)}">`)}
+      ${field('Location', `<input name="location" maxlength="160" value="${esc(ev.location)}">`)}
+      <div class="grid2">
+        ${field('First day', `<input name="start_date" type="date" required value="${ev.start_date}">`)}
+        ${field('Last day', `<input name="end_date" type="date" required value="${ev.end_date}">`)}
+      </div>
+      ${field('Time zone', `<input name="tz" list="tz-options" required value="${esc(ev.tz)}"><datalist id="tz-options">${['America/Denver', 'America/Edmonton', 'America/Chicago', 'America/New_York', 'America/Toronto', 'America/Phoenix', 'America/Los_Angeles', 'America/Vancouver', 'America/Winnipeg', 'America/Regina', 'America/Halifax', 'America/Anchorage', 'Pacific/Honolulu', 'UTC'].map((z) => `<option value="${z}"></option>`).join('')}</datalist>`)}
+      <button class="btn btn-primary" type="submit">Save event</button>
+    </form>
+  </section>
+  <section class="card">
+    <h2>Points &amp; check-in rules</h2>
+    <form class="form" data-form="rules">
+      ${field('Points per Grand Entry check-in', `<input name="checkin" type="number" min="0" max="1000" required value="${rules.checkin}">`)}
+      <div class="grid2">
+        ${field('Check-in opens (minutes before Grand Entry)', `<input name="checkin_opens_min" type="number" min="0" max="720" required value="${rules.checkin_opens_min}">`)}
+        ${field('Check-in closes (minutes after)', `<input name="checkin_closes_min" type="number" min="0" max="720" required value="${rules.checkin_closes_min}">`)}
+      </div>
+      <p class="field-label">Placement points (leave a place blank for none)</p>
+      <div class="grid3">${Array.from({ length: maxPlace }, (_, i) => i + 1).map((n) => field(ordinal(n), `<input name="place_${n}" type="number" min="0" max="1000" value="${rules.places[String(n)] ?? ''}" placeholder="–">`)).join('')}</div>
+      <button class="btn btn-primary" type="submit">Save rules</button>
+    </form>
+  </section>
+  <section class="card">
+    <h2>Staff PIN</h2>
+    <form class="form" data-form="pin">
+      ${field('New PIN', '<input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,10}" minlength="4" maxlength="10" autocomplete="new-password" required>')}
+      ${field('Repeat new PIN', '<input name="pin2" type="password" inputmode="numeric" pattern="[0-9]{4,10}" minlength="4" maxlength="10" autocomplete="new-password" required>')}
+      <button class="btn btn-primary" type="submit">Change PIN</button>
+    </form>
+    <button class="btn btn-block" data-action="signout">Sign out of staff tools</button>
+  </section>
+  <details class="card">
+    <summary><span>Activity log</span><span class="muted small">Latest ${audit.audit.length}</span></summary>
+    <ol class="audit">${audit.audit.map((a) => `<li><span class="muted small">${esc(fmtStamp(a.at, ev.tz))}</span> ${esc(AUDIT_LABEL[a.action] || a.action)}${a.detail ? ` <span class="muted small">${esc(a.detail)}</span>` : ''}</li>`).join('')}</ol>
+  </details>`;
+}
+
+export function mountSettings(root, p, ctx) {
+  bind(root, ctx.signal, {
+    submit: {
+      event: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        if (v.end_date < v.start_date) return showFormError(form, { message: 'The last day cannot be before the first day.' });
+        if (!validTz(v.tz)) return showFormError(form, { message: 'Choose a time zone from the list.' });
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('PATCH', '/staff/event', { name: v.name, location: v.location, start_date: v.start_date, end_date: v.end_date, tz: v.tz }, { staff: true }));
+          toast('Event saved', 'ok');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      rules: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const places = {};
+        for (const [key, value] of Object.entries(v)) {
+          if (key.startsWith('place_') && value !== '') places[key.slice(6)] = Number(value);
+        }
+        if (!Object.keys(places).length) return showFormError(form, { message: 'Give at least one placement some points.' });
+        try {
+          await busy(form.querySelector('[type=submit]'), () =>
+            api(
+              'PATCH',
+              '/staff/event',
+              { rules: { checkin: Number(v.checkin), checkin_opens_min: Number(v.checkin_opens_min), checkin_closes_min: Number(v.checkin_closes_min), places } },
+              { staff: true }
+            )
+          );
+          toast('Rules saved', 'ok');
+          ctx.invalidate();
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      pin: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        if (v.pin !== v.pin2) return showFormError(form, { message: 'The two PINs do not match.' });
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/event/pin', { pin: v.pin }, { staff: true }));
+          form.reset();
+          toast('PIN changed. Use it the next time you sign in.', 'ok');
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+    click: {
+      signout: () => signOut(ctx),
+    },
+  });
+}

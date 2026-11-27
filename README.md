@@ -1,0 +1,134 @@
+# Powwow Hub
+
+A small web app for a pow wow: attendees see Grand Entry times, register as
+dancers, keep a pass with a QR code, follow contest points and register a
+campsite. Staff check dancers in at the arena door, record placements and
+royalty points, and run the campground, all from a phone.
+
+It is one Python process and one SQLite file. Python standard library only,
+no build step, no npm, no containers.
+
+## What it covers
+
+| Need | Attendee side | Staff side |
+| --- | --- | --- |
+| Grand Entry times | Next session, countdown, full schedule, check-in window | Add, edit, archive sessions (time, notes) |
+| Dancer check-in | Pass with contestant number + QR code | Check-in desk: number, QR code or camera link; undo; late/early confirm |
+| Dancer category registration | Self-registration with phone verification; edit; withdraw | Desk registration, roster search, edit, withdraw/restore, categories |
+| Dancer points | Own points ledger; standings by category | Place points (1st/2nd/3rd...), manual points with a reason, reverse an entry |
+| Royalty points | Royalty standings | Candidates, points by session with a reason |
+| Campsite registration and check-in | Register, pass with QR code, cancel | Waiting / checked in / checked out / cancelled; camp spot; notes |
+
+## Run it
+
+```
+python3 serve.py --host 127.0.0.1 --port 8787 --data-dir ./data
+# or: python3 -m powwow --host 127.0.0.1 --port 8787 --data-dir ./data
+```
+
+Open `http://127.0.0.1:8787/`. A fresh instance prints a one-time setup key in
+its log and shows a setup page: enter the key, the event name, venue, dates,
+time zone and a staff PIN. The key is deleted from the database once setup is
+complete. `--print-setup-key` prints a pending key again.
+
+Environment equivalents: `POWWOW_HOST`, `POWWOW_PORT`, `POWWOW_DATA_DIR`,
+`POWWOW_SETUP_KEY`.
+
+Bind to loopback and put a TLS reverse proxy in front. There is no TLS in the
+app itself.
+
+## Phones
+
+The pages are written for a 390 px wide screen first, work in light and dark
+mode, and install to a home screen (manifest + icon, no service worker). Staff
+sign-in lasts 12 hours per device and is revoked by "Exit staff" or a PIN
+change.
+
+## How the pieces fit
+
+- **`powwow/core.py`** is pure logic: validation, time rules, points, QR
+  parsing. No network, clock or database access, so every rule is unit-tested.
+- **`powwow/db.py`** owns the SQLite schema (`SCHEMA_VERSION = 1`). Reads run in
+  autocommit; writes take a process-wide lock and an `IMMEDIATE` transaction,
+  so contestant numbers and the points ledger are allocated one at a time.
+- **`powwow/api.py`** is the HTTP layer: routing, staff sessions, rate limits,
+  static files, security headers.
+- **`powwow/static/`** is a no-build front end: native ES modules, a hash
+  router (`app.js`), attendee views (`public.js`), staff views (`staff.js`),
+  design tokens in `app.css`. `vendor/` holds the MIT-licensed QR encoder
+  (kazuhikoarase/qrcode-generator) with its licence file.
+- **`serve.py`** is the production entry point the systemd unit starts.
+
+Public API (no sign-in):
+
+```
+GET    /api/health                     GET  /api/bootstrap
+POST   /api/setup                      POST /api/dancers            (register)
+POST   /api/dancers/lookup             GET  /api/dancers/<id>       PATCH/DELETE  (needs the pass token)
+GET    /api/dancers/<id>/pass          GET  /api/dancers/<id>/points
+GET    /api/standings
+POST   /api/campsites                  GET/PATCH /api/campsites/<code>   POST /api/campsites/<code>/cancel
+```
+
+Staff API (bearer token from `POST /api/staff/session` with the PIN):
+
+```
+DELETE /api/staff/session              GET  /api/staff/summary        GET  /api/staff/audit
+GET/POST /api/staff/dancers            GET/PATCH /api/staff/dancers/<id>
+POST/GET/DELETE /api/staff/checkins    POST/GET/DELETE /api/staff/points
+GET  /api/staff/campsites              PATCH /api/staff/campsites/<id>      POST .../<id>/<transition>
+GET/POST/PATCH /api/staff/royalty
+GET/PATCH /api/staff/event             POST /api/staff/event/pin
+POST/PATCH/DELETE /api/staff/sessions  POST/PATCH/DELETE /api/staff/categories
+```
+
+Errors are always `{"error": {"code": "...", "message": "..."}}` with a
+matching HTTP status.
+
+## QR codes
+
+A pass QR code contains a public identifier only, never a secret:
+`PWH1-D-<contestant number>` for a dancer and `PWH1-C-<campsite code>` for a
+campsite. When the app is served over http(s) the code is wrapped in a link
+(`<origin>/#/staffcheckin?s=PWH1-D-12`), so a phone camera opens the staff
+desk directly; a staff scanner that reads the raw code gets the same result.
+Staff can also type the number.
+
+## Security and privacy
+
+- The staff PIN is stored as a salted hash (PBKDF2). Guessing is rate limited
+  (8 attempts per 5 minutes per address). Staff tokens live in the browser's
+  local storage only.
+- Registration asks for a phone number; the last four digits act as the
+  pass's secret for later edits. Lookups by those digits are rate limited
+  (20/minute), as are campsite lookups by code (300/minute, shared by phones
+  behind one address) and all anonymous writes (60/minute).
+- `X-Forwarded-For` is trusted only when the TCP peer is loopback, that is,
+  when the request arrived through the local reverse proxy.
+- Security headers on every response: a strict Content-Security-Policy (no
+  inline script or style, no third-party origins), `frame-ancestors 'none'`,
+  `nosniff`, a restrictive `Referrer-Policy`, `Permissions-Policy`.
+- Request bodies must carry `Content-Length` and are capped; chunked bodies
+  are refused.
+
+The database holds names and phone numbers of dancers and campers. Keep the
+instance private (tailnet or venue network), back up the data directory, and
+delete it after the event if the organizers do not need it.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests
+```
+
+101 tests on Python 3.12 and 3.14: core rules, every API route including the
+permission boundaries, the real HTTP socket server, the production entry
+point (`serve.py` started as a subprocess, including one whole event over
+real HTTP: setup, registration, check-in, points, royalty, campsite
+lifecycle, PIN change, sign-out), and a WCAG contrast audit of the colour
+tokens in both themes (`tests/test_contrast.py` reads the served `app.css`).
+
+## Install it on your own server
+
+The installation for a plain Linux server lives in `deploy/install.sh`, with
+its values in `deploy/config.env`.
