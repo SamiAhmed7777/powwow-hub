@@ -11,3 +11,6 @@ data/
 
 # build output
 bin/
+
+# deploy evidence transcripts (local proof; Caddyfile copies stay out of git)
+deploy/evidence-*/
