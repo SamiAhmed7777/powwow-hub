@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Powwow Hub">
   <rect width="64" height="64" rx="14" fill="#9a2b1c"/>
-  <circle cx="45" cy="18" r="7" fill="#f4ecdf"/>
-  <path d="M32 13 L53 50 H11 Z" fill="none" stroke="#f4ecdf" stroke-width="4" stroke-linejoin="round"/>
-  <path d="M24.5 50 L32 37.5 L39.5 50" fill="none" stroke="#f4ecdf" stroke-width="4" stroke-linejoin="round"/>
+  <circle cx="45" cy="18" r="7" fill="#fff2ef"/>
+  <path d="M32 13 L53 50 H11 Z" fill="none" stroke="#fff2ef" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M24.5 50 L32 37.5 L39.5 50" fill="none" stroke="#fff2ef" stroke-width="4" stroke-linejoin="round"/>
 </svg>
