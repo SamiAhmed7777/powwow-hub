@@ -157,16 +157,56 @@ class TimeRules(unittest.TestCase):
         self.assertEqual(core.event_days("2026-08-14", "2026-08-14"), ["2026-08-14"])
         raises(self, "invalid", core.event_days, "2026-08-16", "2026-08-14")
 
-    def test_default_sessions_and_categories(self):
+    def test_default_sessions(self):
         sessions = core.default_sessions("2026-08-14", "2026-08-16")
         self.assertEqual(len(sessions), 6)
         self.assertEqual((sessions[0]["label"], sessions[0]["grand_entry"]), ("Afternoon Session", "13:00"))
         self.assertEqual((sessions[1]["label"], sessions[1]["grand_entry"]), ("Evening Session", "19:00"))
+
+    def test_styles_add_chicken_dance_and_specials(self):
+        self.assertEqual(
+            core.STYLES["M"],
+            ("Northern Traditional", "Southern Traditional", "Grass Dance", "Fancy Dance", "Chicken Dance", "Specials"),
+        )
+        self.assertEqual(
+            core.STYLES["W"],
+            ("Northern Traditional", "Southern Traditional", "Jingle Dress", "Fancy Shawl", "Specials"),
+        )
+
+    def test_starter_categories_add_chicken_dance_and_specials(self):
         categories = core.default_categories()
-        self.assertEqual(len(categories), 33)
-        self.assertEqual(len({c["name"] for c in categories}), 33)
+        # Counted by hand, not from the code: 4 age groups x (6 Men's + 5 Women's styles) + Tiny Tots.
+        self.assertEqual(len(categories), 45)
+        self.assertEqual(len({c["name"] for c in categories}), 45)
+        self.assertEqual([c["sort_order"] for c in categories], list(range(45)))
         self.assertEqual(categories[-1]["name"], "Tiny Tots")
-        self.assertEqual(categories[0]["sort_order"], 0)
+        names = [c["name"] for c in categories]
+        for age in ("Golden Age", "Adult", "Teen", "Junior"):
+            self.assertIn("{} Men's Chicken Dance".format(age), names)
+            self.assertIn("{} Men's Specials".format(age), names)
+            self.assertIn("{} Women's Specials".format(age), names)
+        self.assertNotIn("Adult Women's Chicken Dance", names)
+        self.assertNotIn("Tiny Tots Specials", names)
+
+    def test_starter_categories_list_each_division_in_style_order(self):
+        categories = core.default_categories()
+        adult = [(c["division"], c["style"]) for c in categories if c["age_group"] == "Adult (18-54)"]
+        self.assertEqual(
+            adult,
+            [
+                ("Men's", "Northern Traditional"),
+                ("Men's", "Southern Traditional"),
+                ("Men's", "Grass Dance"),
+                ("Men's", "Fancy Dance"),
+                ("Men's", "Chicken Dance"),
+                ("Men's", "Specials"),
+                ("Women's", "Northern Traditional"),
+                ("Women's", "Southern Traditional"),
+                ("Women's", "Jingle Dress"),
+                ("Women's", "Fancy Shawl"),
+                ("Women's", "Specials"),
+            ],
+        )
 
 
 class Secrets(unittest.TestCase):
@@ -200,11 +240,41 @@ class Secrets(unittest.TestCase):
         self.assertEqual(core.parse_qr("PWH1-D-12"), {"kind": "dancer", "number": 12})
         self.assertEqual(core.parse_qr(" pwh1-c-ab234c\n"), {"kind": "campsite", "code": "AB234C"})
         with self.assertRaises(ValueError):
-            core.qr_payload("vendor", 1)
+            core.qr_payload("royalty", 1)
 
     def test_qr_parse_rejects_junk(self):
-        for junk in ("", None, "12", "PWH1-D-", "PWH1-D-01", "PWH1-X-12", "PWH2-D-12", "PWH1-D-1234567", "PWH1-C-12345", "https://example.com/PWH1-D-12"):
+        for junk in (
+            "",
+            None,
+            "12",
+            "PWH1-D-",
+            "PWH1-D-01",
+            "PWH1-X-12",
+            "PWH2-D-12",
+            "PWH1-D-1234567",
+            "PWH1-C-12345",
+            "PWH1-C-123456",
+            "https://example.com/PWH1-D-12",
+        ):
             self.assertIsNone(core.parse_qr(junk), junk)
+
+    def test_vendor_qr_roundtrip(self):
+        self.assertEqual(core.qr_payload("vendor", "AB234C"), "PWH1-V-AB234C")
+        self.assertEqual(core.parse_qr("PWH1-V-AB234C"), {"kind": "vendor", "code": "AB234C"})
+        self.assertEqual(core.parse_qr(" pwh1-v-ab234c\n"), {"kind": "vendor", "code": "AB234C"})
+
+    def test_qr_parse_accepts_all_digit_codes(self):
+        # The code alphabet is the digits 2-9 and capital letters, so one code
+        # in 4096 is all digits. It is still a code: the kind letter says so.
+        self.assertEqual(core.parse_qr(core.qr_payload("campsite", "234567")), {"kind": "campsite", "code": "234567"})
+        self.assertEqual(core.parse_qr(core.qr_payload("vendor", "246829")), {"kind": "vendor", "code": "246829"})
+
+    def test_qr_parse_is_plain_ascii_like_the_browser(self):
+        # Only ASCII spaces, tabs and line breaks are trimmed, and only ASCII
+        # digits and capitals are read: exactly what the browser-side parser does.
+        self.assertEqual(core.parse_qr(" \tPWH1-D-12\r\n"), {"kind": "dancer", "number": 12})
+        for text in ("PWH1-D-1\u0662", "\ufeffPWH1-D-12", "PWH1-D-12\u00a0", "\x1cPWH1-D-12", "PWH1-D-12\x85"):
+            self.assertIsNone(core.parse_qr(text), repr(text))
 
 
 class Standings(unittest.TestCase):

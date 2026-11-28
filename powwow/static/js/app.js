@@ -12,6 +12,7 @@ const ROUTES = {
   pass: { title: 'My dancer pass', tab: 'pass', render: pub.renderPass, mount: pub.mountPass },
   standings: { title: 'Points and standings', tab: 'standings', render: pub.renderStandings },
   camp: { title: 'Campsite', tab: 'camp', render: pub.renderCamp, mount: pub.mountCamp },
+  vendors: { title: 'Vendors', tab: 'vendors', render: pub.renderVendors, mount: pub.mountVendors },
   stafflogin: { title: 'Staff sign-in', tab: 'staffcheckin', render: staff.renderLogin, mount: staff.mountLogin },
   staffcheckin: { title: 'Check-in desk', tab: 'staffcheckin', staff: true, render: staff.renderCheckin, mount: staff.mountCheckin },
   staffroster: { title: 'Dancers', tab: 'staffcheckin', staff: true, render: staff.renderRoster, mount: staff.mountRoster },
@@ -19,6 +20,8 @@ const ROUTES = {
   staffpoints: { title: 'Points', tab: 'staffcheckin', staff: true, render: staff.renderPoints, mount: staff.mountPoints },
   staffroyalty: { title: 'Royalty', tab: 'staffcheckin', staff: true, render: staff.renderRoyalty, mount: staff.mountRoyalty },
   staffcamps: { title: 'Campsites', tab: 'staffcheckin', staff: true, render: staff.renderCamps, mount: staff.mountCamps },
+  staffvendors: { title: 'Vendors', tab: 'staffcheckin', staff: true, render: staff.renderVendors, mount: staff.mountVendors },
+  staffvendor: { title: 'Vendor record', tab: 'staffcheckin', staff: true, render: staff.renderVendor, mount: staff.mountVendor },
   staffschedule: { title: 'Schedule', tab: 'staffcheckin', staff: true, render: staff.renderScheduleAdmin, mount: staff.mountScheduleAdmin },
   staffcategories: { title: 'Categories', tab: 'staffcheckin', staff: true, render: staff.renderCategories, mount: staff.mountCategories },
   staffsettings: { title: 'Settings', tab: 'staffcheckin', staff: true, render: staff.renderSettings, mount: staff.mountSettings },
@@ -29,6 +32,7 @@ const TABS = [
   ['pass', 'Pass'],
   ['standings', 'Points'],
   ['camp', 'Camp'],
+  ['vendors', 'Vendors'],
   ['staffcheckin', 'Staff'],
 ];
 

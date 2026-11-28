@@ -126,6 +126,25 @@ export const REASON = {
 
 export const UNITS = { tent: 'Tent', rv: 'RV / camper', tipi: 'Tipi', van: 'Van / truck camper', other: 'Other' };
 
+// Vendor types are what core.VENDOR_TYPES lists on the server.
+export const VENDOR_TYPES = {
+  food: 'Food',
+  jewelry: 'Jewelry',
+  art: 'Art',
+  clothing: 'Clothing',
+  music: 'Music',
+  info: 'Information',
+  other: 'Other',
+};
+
+// A vendor moves through the same four states as a campsite.
+export const VENDOR_STATUS = {
+  registered: ['Registered', 'chip-info'],
+  checked_in: ['Checked in', 'chip-ok'],
+  departed: ['Checked out', ''],
+  cancelled: ['Cancelled', 'chip-danger'],
+};
+
 export const alertBox = (kind, html) =>
   `<div class="alert alert-${kind}" role="${kind === 'danger' ? 'alert' : 'status'}">${html}</div>`;
 
@@ -275,6 +294,12 @@ export const AUDIT_LABEL = {
   'campsite.checkout': 'Checked a campsite out',
   'campsite.cancel': 'Cancelled a campsite',
   'campsite.reopen': 'Reopened a campsite',
+  'vendor.create': 'Registered a vendor',
+  'vendor.update': 'Edited a vendor',
+  'vendor.checkin': 'Checked a vendor in',
+  'vendor.checkout': 'Checked a vendor out',
+  'vendor.cancel': 'Cancelled a vendor',
+  'vendor.reopen': 'Reopened a vendor',
   'royalty.create': 'Added royalty',
   'royalty.update': 'Edited royalty',
   'session.create': 'Added a session',

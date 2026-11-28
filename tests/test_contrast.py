@@ -114,10 +114,46 @@ def failings(pairs, theme, minimum):
     return out
 
 
+def resolve(tokens: dict) -> dict:
+    """A token may forward to another token (``var(--brand)``). Resolve it to the value it points
+    at, so a measurement sees the colour the browser actually paints. A cycle stops at the first
+    repeat, and an unknown reference keeps its literal text (which the measurement then reports
+    as unmeasurable rather than silently accepting)."""
+    out = {}
+    for name, value in tokens.items():
+        seen = set()
+        current = value
+        while isinstance(current, str) and current.strip().startswith("var("):
+            match = re.fullmatch(r"var\(--([a-z0-9-]+)\)", current.strip())
+            if not match or match.group(1) in seen:
+                break
+            seen.add(match.group(1))
+            target = tokens.get(match.group(1))
+            if target is None:
+                break
+            current = target
+        out[name] = current
+    return out
+
+
 class TestContrast(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.themes = parse_tokens(CSS)
+        # The measured palette: forwarded tokens resolved to the colour the browser paints.
+        cls.painted = {"light": resolve(cls.themes["light"]), "dark": resolve(cls.themes["dark"])}
+
+    def test_accent_is_the_brand_red(self):
+        """Links, the focus ring and the "next session" edge take the brand's red.
+
+        The accent forwards to --brand instead of repeating a hex, so the two can never drift
+        apart on the next palette retune: one token decides both.
+        """
+        for scheme in THEMES:
+            self.assertEqual(self.themes[scheme]["accent"], "var(--brand)",
+                             "%s theme: --accent does not forward to --brand" % scheme)
+            self.assertEqual(self.painted[scheme]["accent"], self.painted[scheme]["brand"],
+                             "%s theme: the painted accent is not the brand colour" % scheme)
 
     def test_dark_theme_overrides_every_colour_token(self):
         # A colour token the dark block forgets would keep its light value on a
@@ -133,20 +169,27 @@ class TestContrast(unittest.TestCase):
         # The QR paper stays pure white so scanners read the code in both themes.
         self.assertEqual("#ffffff", light["qr-paper"])
         self.assertEqual("#ffffff", self.themes["dark"]["qr-paper"])
+        # A token that FORWARDS to another one needs no dark declaration: it follows whatever the
+        # dark block sets the target to, which is the point of forwarding.
+        for name, value in light.items():
+            if isinstance(value, str) and value.strip().startswith("var("):
+                target = re.fullmatch(r"var\(--([a-z0-9-]+)\)", value.strip()).group(1)
+                self.assertIn(target, self.themes["dark_keys"],
+                              "light --%s forwards to --%s, which the dark block never declares" % (name, target))
 
     def test_text_pairs_in_both_themes(self):
         for scheme in THEMES:
-            problems = failings(TEXT_PAIRS, self.themes[scheme], 4.5)
+            problems = failings(TEXT_PAIRS, self.painted[scheme], 4.5)
             self.assertEqual([], problems, "%s theme:\n%s" % (scheme, "\n".join(p[3] for p in problems)))
 
     def test_large_text_pairs_in_both_themes(self):
         for scheme in THEMES:
-            problems = failings(LARGE_TEXT_PAIRS, self.themes[scheme], 3.0)
+            problems = failings(LARGE_TEXT_PAIRS, self.painted[scheme], 3.0)
             self.assertEqual([], problems, "%s theme:\n%s" % (scheme, "\n".join(p[3] for p in problems)))
 
     def test_control_outlines_in_both_themes(self):
         for scheme in THEMES:
-            problems = failings(NON_TEXT_PAIRS, self.themes[scheme], 3.0)
+            problems = failings(NON_TEXT_PAIRS, self.painted[scheme], 3.0)
             self.assertEqual([], problems, "%s theme:\n%s" % (scheme, "\n".join(p[3] for p in problems)))
 
     def test_every_colour_in_the_rules_is_a_token(self):

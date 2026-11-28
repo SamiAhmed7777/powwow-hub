@@ -1,17 +1,26 @@
 // QR codes: render a pass code and read one with the camera.
 //
-// A pass code carries only a public identifier (contestant number or campsite
-// code). It never contains a secret: showing it proves nothing by itself.
+// A pass code carries only a public identifier (contestant number, campsite
+// code or vendor code). It never contains a secret: showing it proves nothing
+// by itself.
 
 import { qrcode } from '../vendor/qrcode.mjs';
 
 const NS = 'http://www.w3.org/2000/svg';
-const PAYLOAD = /^\s*(?:PWH|PWH1)-(D|C)-([1-9]\d{0,5}|[A-Z2-9]{6})\s*$/i;
+// The grammar of core.parse_qr on the server, in the same characters: plain
+// ASCII, with spaces, tabs and line breaks forgiven at the two ends.
+const EDGES = /^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g;
+const ASCII = /^[\x00-\x7f]*$/;
+const PAYLOAD = /^(?:PWH|PWH1)-(D|C|V)-([1-9][0-9]{0,5}|[A-Z2-9]{6})$/i;
+const NUMBER = /^[0-9]+$/;
+const CODE = /^[A-Z2-9]{6}$/;
 // A phone's camera app opens a scanned code as a link: <origin>/#/staffcheckin?s=<payload>
-const LINKED = /^[a-z][a-z0-9+.-]*:\/\/[^\s#]*#\/(?:staffcheckin|staffcamps)\?s=([A-Za-z0-9-]{1,40})$/i;
+const LINKED = /^[a-z][a-z0-9+.-]*:\/\/[^\s#]*#\/(?:staffcheckin|staffcamps|staffvendors)\?s=([A-Za-z0-9-]{1,40})$/i;
+const KIND = { D: 'dancer', C: 'campsite', V: 'vendor' };
 
 const rawDancer = (number) => `PWH1-D-${number}`;
 const rawCampsite = (code) => `PWH1-C-${code}`;
+const rawVendor = (code) => `PWH1-V-${code}`;
 
 // What goes inside a pass's QR code: a link when the app is served over the
 // web (the camera opens the matching staff page), the bare code otherwise.
@@ -22,21 +31,24 @@ function passCode(raw, page) {
 
 export const dancerPayload = (number) => passCode(rawDancer(number), 'staffcheckin');
 export const campsitePayload = (code) => passCode(rawCampsite(code), 'staffcamps');
+export const vendorPayload = (code) => passCode(rawVendor(code), 'staffvendors');
 
 // The payload part mirrors core.parse_qr on the server; unwrapping the link
 // form is client-only. Returns null for anything that is not a pass code.
+// The kind letter is what tells a code from a contestant number, so a code
+// made of digits only is still a code.
 export function parseQr(text) {
   if (typeof text !== 'string') return null;
-  let raw = text.trim();
+  let raw = text.replace(EDGES, '');
+  if (!ASCII.test(raw)) return null;
   const linked = LINKED.exec(raw);
   if (linked) raw = linked[1];
   const m = PAYLOAD.exec(raw);
   if (!m) return null;
+  const kind = KIND[m[1].toUpperCase()];
   const ident = m[2].toUpperCase();
-  if (m[1].toUpperCase() === 'D') {
-    return /^\d+$/.test(ident) ? { kind: 'dancer', number: Number(ident) } : null;
-  }
-  return /^[A-Z2-9]{6}$/.test(ident) ? { kind: 'campsite', code: ident } : null;
+  if (kind === 'dancer') return NUMBER.test(ident) ? { kind, number: Number(ident) } : null;
+  return CODE.test(ident) ? { kind, code: ident } : null;
 }
 
 export function qrSvg(text, size = 200) {

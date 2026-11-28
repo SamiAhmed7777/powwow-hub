@@ -1,14 +1,14 @@
 // Staff tools: sign-in, the Grand Entry check-in desk, dancer records, points,
-// royalty, campsites, schedule, categories and event settings.
+// royalty, campsites, vendors, schedule, categories and event settings.
 
 import { api, setStaffToken, store } from './api.js';
 import {
   esc, field, formValues, validTz, fmtDay, fmtDayShort, fmtTime, fmtStamp, fmtClock,
-  ordinal, statusChip, CAMP_STATUS, UNITS, AUDIT_LABEL, alertBox, errorHtml,
+  ordinal, statusChip, CAMP_STATUS, UNITS, VENDOR_STATUS, VENDOR_TYPES, AUDIT_LABEL, alertBox, errorHtml,
   emptyBox, toast, busy, confirmAction, showFormError, clearFormError, bind, ledgerRows, debounce,
 } from './ui.js';
-import { createScanner, canScan, cameraMessage, dancerPayload, parseQr } from './qr.js';
-import { categorySelect } from './public.js';
+import { createScanner, canScan, cameraMessage, dancerPayload, vendorPayload, parseQr } from './qr.js';
+import { categorySelect, vendorFields, vendorBody } from './public.js';
 
 const NAV = [
   ['staffcheckin', 'Check-in'],
@@ -16,6 +16,7 @@ const NAV = [
   ['staffpoints', 'Points'],
   ['staffroyalty', 'Royalty'],
   ['staffcamps', 'Campsites'],
+  ['staffvendors', 'Vendors'],
   ['staffschedule', 'Schedule'],
   ['staffcategories', 'Categories'],
   ['staffsettings', 'Settings'],
@@ -203,12 +204,13 @@ export function mountCheckin(root, p, ctx) {
   };
 
   // Accepts a contestant number, a pass code (PWH1-D-12) or the link a phone
-  // camera reads off a pass. A campsite code is turned away with a pointer.
+  // camera reads off a pass. A campsite or vendor code is turned away with a pointer.
   const lookup = async (raw) => {
     const text = String(raw || '').trim();
     const hit = parseQr(text);
-    if (hit && hit.kind === 'campsite') {
-      result.innerHTML = alertBox('warn', 'That code is a campsite pass. Campsites are checked in under <a href="#/staffcamps">Campsites</a>.');
+    if (hit && hit.kind !== 'dancer') {
+      const [what, tools, page] = hit.kind === 'campsite' ? ['campsite', 'Campsites', 'staffcamps'] : ['vendor', 'Vendors', 'staffvendors'];
+      result.innerHTML = alertBox('warn', `That code is a ${what} pass. ${tools} are checked in under <a href="#/${page}">${tools}</a>.`);
       input.value = '';
       focusInput();
       return;
@@ -259,7 +261,7 @@ export function mountCheckin(root, p, ctx) {
           (hit) => {
             panel.hidden = true;
             if (hit.kind === 'dancer') lookup(String(hit.number));
-            else toast('That code is a campsite pass, not a dancer pass.');
+            else toast(`That code is a ${hit.kind} pass, not a dancer pass.`);
           },
           (err) => {
             panel.hidden = true;
@@ -792,7 +794,8 @@ export function mountRoyalty(root, p, ctx) {
 
 // -------------------------------------------------------------- campsites ----
 
-const CAMP_TABS = [
+// Campsites and vendors are listed in the same four states, waiting first.
+const STATUS_TABS = [
   ['registered', 'Waiting'],
   ['checked_in', 'Checked in'],
   ['departed', 'Checked out'],
@@ -829,9 +832,11 @@ export async function renderCamps(p, ctx) {
   const counts = {};
   for (const c of campList) counts[c.status] = (counts[c.status] || 0) + 1;
   campScan = null;
+  let notice = '';
   if (ctx.scan) {
     const hit = parseQr(ctx.scan);
     campScan = hit ? (hit.kind === 'campsite' ? hit.code : '') : ctx.scan.slice(0, 64);
+    if (hit && hit.kind !== 'campsite') notice = alertBox('warn', `That code is a ${hit.kind} pass, not a campsite pass.`);
   }
   let tab = campTab();
   const q = campScan || store.get('campQ', '');
@@ -841,7 +846,8 @@ export async function renderCamps(p, ctx) {
   <form class="filters" data-form="camp-filter" role="search" autocomplete="off">
     <input name="q" data-input="camp-filter" placeholder="Code, name or spot" aria-label="Search campsites" value="${esc(q)}">
   </form>
-  <div class="tabs" role="tablist" aria-label="Campsite status">${CAMP_TABS.map(([key, label]) => `<button type="button" role="tab" data-action="camp-tab" data-tab="${key}" aria-selected="${tab === key}">${label} <span class="muted">${counts[key] || 0}</span></button>`).join('')}</div>
+  ${notice}
+  <div class="tabs" role="tablist" aria-label="Campsite status">${STATUS_TABS.map(([key, label]) => `<button type="button" role="tab" data-action="camp-tab" data-tab="${key}" aria-selected="${tab === key}">${label} <span class="muted">${counts[key] || 0}</span></button>`).join('')}</div>
   <ul class="list card" data-role="camp-list"></ul>
   <p class="footnote">Check-in asks for a spot number or name; leave it blank to fill in later with Edit.</p>`;
 }
@@ -860,7 +866,7 @@ function campTab() {
   if (target) return target.status;
   const remembered = store.get('campTab', 'registered');
   if (campTabTouched || campList.some((c) => c.status === remembered)) return remembered;
-  const first = CAMP_TABS.find(([key]) => campList.some((c) => c.status === key));
+  const first = STATUS_TABS.find(([key]) => campList.some((c) => c.status === key));
   return first ? first[0] : remembered;
 }
 
@@ -944,6 +950,294 @@ export function mountCamps(root, p, ctx) {
           c.status = 'registered';
           toast(`${c.code} is waiting again`, 'ok');
           paintCamps(root, ctx);
+        }
+      },
+    },
+  });
+}
+
+// ---------------------------------------------------------------- vendors ----
+
+let vendorList = [];
+let vendorTabTouched = false;
+// A vendor pass scanned with the phone camera narrows the list to that one
+// vendor until staff type in the search or pick a tab.
+let vendorScan = null;
+
+// The tab in use, chosen as on the campsite list: the scanned vendor's, else
+// the remembered one, else the first that has vendors.
+function vendorTab() {
+  const target = vendorScan ? vendorList.find((v) => v.code === vendorScan) : null;
+  if (target) return target.status;
+  const remembered = store.get('vendorTab', 'registered');
+  if (vendorTabTouched || vendorList.some((v) => v.status === remembered)) return remembered;
+  const first = STATUS_TABS.find(([key]) => vendorList.some((v) => v.status === key));
+  return first ? first[0] : remembered;
+}
+
+// What staff can do to a vendor in each state. The buttons carry what the
+// actions need, so they work on the list and on the record page alike.
+function vendorActions(v) {
+  const attrs = `data-id="${v.id}" data-code="${esc(v.code)}" data-name="${esc(v.name)}"`;
+  if (v.status === 'registered') {
+    return `<button class="btn btn-sm btn-ok" data-action="vendor-checkin" ${attrs}>Check in</button><button class="btn btn-sm" data-action="vendor-cancel" ${attrs}>Cancel</button>`;
+  }
+  if (v.status === 'checked_in') {
+    return `<button class="btn btn-sm" data-action="vendor-checkout" ${attrs}>Check out</button>`;
+  }
+  return `<button class="btn btn-sm" data-action="vendor-reopen" ${attrs}>Reopen</button>`;
+}
+
+function vendorRow(v, tz) {
+  const status = VENDOR_STATUS[v.status] || ['Registered', 'chip-info'];
+  return `<li>
+    <div class="row">
+      <div>
+        <a href="#/staffvendor/${v.id}"><strong class="mono">${esc(v.code)}</strong> ${esc(v.name)}</a> <span class="chip ${status[1]}">${status[0]}</span>
+        <div class="muted small">${esc(VENDOR_TYPES[v.vendor_type] || v.vendor_type)} · ${v.spaces} ${v.spaces === 1 ? 'space' : 'spaces'}${v.power ? ' · needs power' : ''}</div>
+        <div class="muted small">Arrives ${esc(fmtDay(v.arrival_date + 'T12:00:00Z', tz))}</div>
+        ${v.booth ? `<div class="small">Booth <strong>${esc(v.booth)}</strong></div>` : ''}
+        ${v.notes ? `<div class="small">${esc(v.notes)}</div>` : ''}
+      </div>
+      <span class="col right">${vendorActions(v)}</span>
+    </div>
+  </li>`;
+}
+
+function vendorCounts() {
+  const counts = {};
+  for (const v of vendorList) counts[v.status] = (counts[v.status] || 0) + 1;
+  return counts;
+}
+
+function paintVendorTabs(root) {
+  const counts = vendorCounts();
+  for (const b of root.querySelectorAll('[data-action=vendor-tab]')) {
+    const n = b.querySelector('span');
+    if (n) n.textContent = counts[b.dataset.tab] || 0;
+  }
+}
+
+function paintVendors(root, ctx) {
+  paintVendorTabs(root);
+  const tab = vendorTab();
+  const q = (vendorScan || store.get('vendorQ', '') || '').toLowerCase();
+  const rows = vendorList.filter((v) => v.status === tab && (!q || `${v.code} ${v.name} ${v.contact_name} ${v.booth || ''}`.toLowerCase().includes(q)));
+  const empty = vendorScan && !vendorList.some((v) => v.code === vendorScan) ? `<li class="muted">No vendor has code ${esc(vendorScan)}.</li>` : '<li class="muted">No vendors here.</li>';
+  root.querySelector('[data-role=vendor-list]').innerHTML = rows.length ? rows.map((v) => vendorRow(v, ctx.tz())).join('') : empty;
+  for (const b of root.querySelectorAll('[data-action=vendor-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+}
+
+const DONE = { checkin: 'checked in', checkout: 'checked out', cancel: 'cancelled', reopen: 'is waiting again' };
+
+async function vendorAct(v, action, body) {
+  try {
+    const data = await api('POST', `/staff/vendors/${v.id}/${action}`, body || {}, { staff: true });
+    return data.vendor;
+  } catch (err) {
+    toast(err.message, 'danger');
+    return null;
+  }
+}
+
+// Click handlers shared by the list and the record page. `find` gives the
+// vendor a button acts on; `after` runs once a transition has succeeded.
+function vendorHandlers(find, after) {
+  const go = async (btn, action, body) => {
+    const v = find(btn);
+    if (!v) return;
+    const updated = await vendorAct(v, action, body);
+    if (!updated) return;
+    const where = action === 'checkin' && updated.booth ? ` at ${updated.booth}` : '';
+    toast(`${v.code} ${DONE[action]}${where}`, action === 'cancel' ? '' : 'ok');
+    await after(Object.assign(v, updated));
+  };
+  return {
+    'vendor-checkin': (btn) => {
+      const v = find(btn);
+      if (!v) return;
+      const booth = window.prompt(`Booth for ${v.code} (${v.name}). Leave blank if not assigned yet.`, v.booth || '');
+      if (booth !== null) go(btn, 'checkin', { booth: booth.trim() });
+    },
+    'vendor-checkout': (btn) => {
+      const v = find(btn);
+      if (v && confirmAction(`Check ${v.code} (${v.name}) out?`)) go(btn, 'checkout');
+    },
+    'vendor-cancel': (btn) => {
+      const v = find(btn);
+      if (v && confirmAction(`Cancel the vendor registration for ${v.name} (${v.code})?`)) go(btn, 'cancel');
+    },
+    'vendor-reopen': (btn) => {
+      const v = find(btn);
+      if (v && confirmAction(`Reopen the registration for ${v.name} (${v.code})?`)) go(btn, 'reopen');
+    },
+  };
+}
+
+export async function renderVendors(p, ctx) {
+  const boot = await ctx.bootstrap();
+  const data = await api('GET', '/staff/vendors', undefined, { staff: true });
+  vendorList = data.vendors;
+  vendorScan = null;
+  let notice = '';
+  if (ctx.scan) {
+    const hit = parseQr(ctx.scan);
+    if (hit && hit.kind === 'vendor') vendorScan = hit.code;
+    else if (hit) notice = alertBox('warn', `That code is a ${hit.kind} pass, not a vendor pass.`);
+    else vendorScan = ctx.scan.slice(0, 64);
+  }
+  const q = vendorScan || store.get('vendorQ', '');
+  return `
+  ${staffNav('staffvendors')}
+  <h1>Vendors</h1>
+  <form class="filters" data-form="vendor-filter" role="search" autocomplete="off">
+    <input name="q" data-input="vendor-filter" placeholder="Code, name, contact, booth or goods" aria-label="Search vendors" value="${esc(q)}">
+  </form>
+  ${notice}
+  <div class="tabs four" role="tablist" aria-label="Vendor status">${STATUS_TABS.map(([key, label]) => `<button type="button" role="tab" data-action="vendor-tab" data-tab="${key}" aria-selected="${vendorTab() === key}">${label} <span class="muted">${vendorCounts()[key] || 0}</span></button>`).join('')}</div>
+  <ul class="list card" data-role="vendor-list"></ul>
+  <button class="btn btn-block" data-action="vendor-add" aria-expanded="false" aria-controls="vendor-add-form">Register a vendor</button>
+  <form id="vendor-add-form" class="card form" data-form="vendor-add-form" hidden>
+    <h2>Register a vendor</h2>
+    ${vendorFields(boot)}
+    <button class="btn btn-primary" type="submit">Register vendor</button>
+  </form>
+  <p class="footnote">Check-in asks for a booth number or name; leave it blank to fill in later from the vendor's record.</p>`;
+}
+
+export function mountVendors(root, p, ctx) {
+  paintVendors(root, ctx);
+  bind(root, ctx.signal, {
+    input: {
+      'vendor-filter': (el) => {
+        vendorScan = null;
+        store.set('vendorQ', el.value.trim());
+        paintVendors(root, ctx);
+      },
+    },
+    click: {
+      'vendor-tab': (btn) => {
+        vendorScan = null;
+        vendorTabTouched = true;
+        store.set('vendorTab', btn.dataset.tab);
+        paintVendors(root, ctx);
+      },
+      'vendor-add': (btn) => {
+        const form = root.querySelector('#vendor-add-form');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+        btn.textContent = form.hidden ? 'Register a vendor' : 'Hide the registration form';
+        if (!form.hidden) form.querySelector('input[name=name]')?.focus();
+      },
+      ...vendorHandlers(
+        (btn) => vendorList.find((x) => x.id === Number(btn.dataset.id)),
+        async () => paintVendors(root, ctx)
+      ),
+    },
+    submit: {
+      'vendor-add-form': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/vendors', vendorBody(v), { staff: true }));
+          toast(`Registered ${data.vendor.code} ${data.vendor.name}`, 'ok');
+          ctx.navigate('staffvendor', data.vendor.id);
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+}
+
+// When a vendor was checked in and out, in the event's own time.
+function vendorTrail(v, tz) {
+  const trail = [];
+  if (v.checked_in_at) trail.push(`Checked in ${fmtStamp(v.checked_in_at, tz)}`);
+  if (v.checked_out_at) trail.push(`Checked out ${fmtStamp(v.checked_out_at, tz)}`);
+  return trail.length ? `<p class="muted small">${trail.map(esc).join(' · ')}</p>` : '';
+}
+
+export async function renderVendor(id, ctx) {
+  const boot = await ctx.bootstrap();
+  const tz = boot.event.tz;
+  let v = null;
+  try {
+    v = (await api('GET', `/staff/vendors/${Number(id)}`, undefined, { staff: true })).vendor;
+  } catch (err) {
+    if (err.status !== 404) throw err;
+  }
+  if (!v) {
+    return `${staffNav('staffvendors')}<h1>Vendor record</h1>${emptyBox('No vendor has that record. <a href="#/staffvendors">Back to vendors</a>')}`;
+  }
+  const [label, cls] = VENDOR_STATUS[v.status] || ['Registered', 'chip-info'];
+  const cancelled = v.status === 'cancelled';
+  return `
+  ${staffNav('staffvendors')}
+  <p><a href="#/staffvendors">&larr; All vendors</a></p>
+  <section class="card">
+    <div class="row">
+      <div><p class="eyebrow">Vendor code</p><div class="big-number mono">${esc(v.code)}</div><h1>${esc(v.name)}</h1>
+      <p><span class="chip ${cls}">${label}</span> <span class="chip">${esc(VENDOR_TYPES[v.vendor_type] || v.vendor_type)}</span></p>
+      <p class="muted">${v.spaces} ${v.spaces === 1 ? 'booth space' : 'booth spaces'}${v.power ? ' · needs an electrical hook-up' : ''} · arrives ${esc(fmtDay(v.arrival_date + 'T12:00:00Z', tz))}</p>
+      ${v.booth ? `<p>Booth <strong>${esc(v.booth)}</strong></p>` : ''}</div>
+      <div class="qr" data-qr="${vendorPayload(v.code)}" data-qr-size="140"></div>
+    </div>
+    ${vendorTrail(v, tz)}
+    <div class="row actions">${vendorActions(v)}</div>
+  </section>
+  <section class="card">
+    <h2>Registration details</h2>
+    <dl class="facts">
+      <div><dt>Contact person</dt><dd>${esc(v.contact_name)}</dd></div>
+      <div><dt>Phone</dt><dd>${esc(v.phone)}</dd></div>
+      ${v.goods ? `<div><dt>Brings</dt><dd>${esc(v.goods)}</dd></div>` : ''}
+      ${v.booth_detail ? `<div><dt>Booth details</dt><dd>${esc(v.booth_detail)}</dd></div>` : ''}
+      <div><dt>Registered</dt><dd>${esc(fmtStamp(v.created_at, tz))}${v.created_by === 'staff' ? ' at the desk' : ' by the vendor'}</dd></div>
+      ${v.notes ? `<div><dt>Notes</dt><dd>${esc(v.notes)}</dd></div>` : ''}
+    </dl>
+    ${cancelled ? alertBox('info', 'Reopen this registration before editing it.') : ''}
+    <div class="row actions">
+      <button class="btn" data-action="edit" aria-expanded="false" aria-controls="vendor-edit"${cancelled ? ' disabled' : ''}>Edit registration</button>
+    </div>
+    <form id="vendor-edit" class="form" data-form="vendor-edit" hidden>
+      ${vendorFields(boot, v)}
+      ${field('Booth number or name', `<input name="booth" maxlength="24" value="${esc(v.booth || '')}" placeholder="e.g. A12, near the arbor">`, 'Where the vendor sets up. Staff only.')}
+      <div class="row actions"><button class="btn btn-primary" type="submit">Save changes</button><button class="btn btn-ghost" type="button" data-action="edit-close">Cancel</button></div>
+    </form>
+  </section>`;
+}
+
+export function mountVendor(root, id, ctx) {
+  bind(root, ctx.signal, {
+    click: {
+      ...vendorHandlers(
+        // The record page keeps nothing in memory: a button says which vendor it acts on.
+        (btn) => ({ id: Number(btn.dataset.id), code: btn.dataset.code, name: btn.dataset.name, booth: null }),
+        async () => ctx.refresh()
+      ),
+      edit: (btn) => {
+        const form = root.querySelector('#vendor-edit');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+      },
+      'edit-close': () => {
+        root.querySelector('#vendor-edit').hidden = true;
+        root.querySelector('[data-action=edit]')?.setAttribute('aria-expanded', 'false');
+      },
+    },
+    submit: {
+      'vendor-edit': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = vendorBody(v);
+        body.booth = v.booth;
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('PATCH', `/staff/vendors/${Number(id)}`, body, { staff: true }));
+          toast('Vendor registration updated', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
         }
       },
     },

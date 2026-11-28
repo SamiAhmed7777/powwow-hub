@@ -125,6 +125,31 @@ CREATE TABLE IF NOT EXISTS campsites (
     checked_out_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS vendors (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    code            TEXT NOT NULL UNIQUE,
+    name            TEXT NOT NULL,
+    contact_name    TEXT NOT NULL,
+    phone           TEXT NOT NULL,
+    vendor_type     TEXT NOT NULL
+                    CHECK (vendor_type IN ('food', 'jewelry', 'art', 'clothing', 'music', 'info', 'other')),
+    goods           TEXT NOT NULL DEFAULT '',
+    spaces          INTEGER NOT NULL DEFAULT 1 CHECK (spaces BETWEEN 1 AND 10),
+    booth_detail    TEXT NOT NULL DEFAULT '',
+    power           INTEGER NOT NULL DEFAULT 0,
+    arrival_date    TEXT NOT NULL,
+    notes           TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'registered'
+                    CHECK (status IN ('registered', 'checked_in', 'departed', 'cancelled')),
+    booth           TEXT NOT NULL DEFAULT '',
+    created_by      TEXT NOT NULL DEFAULT 'self'
+                    CHECK (created_by IN ('self', 'staff')),
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    checked_in_at   TEXT,
+    checked_out_at  TEXT
+);
+
 CREATE TABLE IF NOT EXISTS audit (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     at     TEXT NOT NULL,

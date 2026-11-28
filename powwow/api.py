@@ -30,6 +30,8 @@ from .db import Database
 APP_NAME = "Powwow Hub"
 VERSION = "1.0.1"
 MAX_BODY_BYTES = 64 * 1024
+DRAIN_MAX_BYTES = MAX_BODY_BYTES * 4  # most of a refused body that is read before the answer
+DRAIN_SECONDS = 2.0  # how long a refused body is given to finish arriving
 SETUP_KEY_OPEN = "open"
 
 CONTENT_TYPES = {
@@ -57,6 +59,50 @@ SECURITY_HEADERS = {
         "form-action 'self'; object-src 'none'"
     ),
 }
+
+
+# --------------------------------------------------------------------------- #
+# Build fingerprint
+# --------------------------------------------------------------------------- #
+#
+# VERSION is a label people choose; two releases may share one. `build` is
+# what actually runs: a digest of the package tree this process was started
+# from, read once at import. /api/health reports it, so a deploy can tell the
+# release it just shipped from the one that was live before, and prove a
+# rollback by the same measure.
+
+
+def tree_digest(root: Path, *attached: Path) -> str:
+    """First 16 hex digits of sha256 over a directory tree.
+
+    Every regular file under `root` counts, except bytecode (`__pycache__`
+    directories and `*.pyc`), ordered by its path relative to `root`. Each
+    file contributes its relative POSIX path and its bytes, both length
+    prefixed, so no combination of names and contents can read as another.
+    `attached` files outside the tree (the `serve.py` entry point) count
+    under their file name; a missing one is skipped. Only relative paths are
+    used, so the same tree gives the same digest wherever it is unpacked.
+    """
+    root = Path(root)
+    files = sorted(
+        (p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    entries = [(p.relative_to(root).as_posix(), p) for p in files]
+    entries += [(p.name, p) for p in attached if p.is_file()]
+    digest = hashlib.sha256()
+    for name, path in entries:
+        data = path.read_bytes()
+        encoded = name.encode("utf-8")
+        digest.update(len(encoded).to_bytes(2, "big"))
+        digest.update(encoded)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()[:16]
+
+
+_PACKAGE_DIR = Path(__file__).resolve().parent
+BUILD = tree_digest(_PACKAGE_DIR, _PACKAGE_DIR.parent / "serve.py")
 
 
 # --------------------------------------------------------------------------- #
@@ -432,6 +478,30 @@ class App:
             out["id"] = row["id"]
         return out
 
+    def vendor_public(self, row, *, with_id: bool = False) -> dict:
+        out = {
+            "code": row["code"],
+            "name": row["name"],
+            "contact_name": row["contact_name"],
+            "phone": row["phone"],
+            "vendor_type": row["vendor_type"],
+            "goods": row["goods"],
+            "spaces": row["spaces"],
+            "booth_detail": row["booth_detail"],
+            "power": bool(row["power"]),
+            "arrival_date": row["arrival_date"],
+            "notes": row["notes"],
+            "status": row["status"],
+            "booth": row["booth"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "checked_in_at": row["checked_in_at"],
+            "checked_out_at": row["checked_out_at"],
+        }
+        if with_id:
+            out["id"] = row["id"]
+        return out
+
     def royalty_public(self, row, totals: Optional[dict] = None) -> dict:
         if totals is None:
             totals = self.points_totals("royalty")
@@ -555,6 +625,45 @@ class App:
             "notes": pick("notes", lambda v: core.clean_text(v, "notes", max_len=core.LIMITS["campsite_notes"]), ""),
         }
 
+    def _vendor_fields(self, body: dict, ev: dict, current: Optional[dict] = None) -> dict:
+        def pick(key: str, cleaner: Callable, default: Any) -> Any:
+            if key in body:
+                return cleaner(body[key])
+            if current is not None:
+                return current[key]
+            return default() if callable(default) else default
+
+        vendor_type = pick("vendor_type", lambda v: core.clean_choice(v, "vendor_type", core.VENDOR_TYPES), None)
+        if vendor_type is None:
+            raise ApiError(400, "missing", "vendor_type is required")
+        arrival = pick("arrival_date", lambda v: core.clean_date(v, "arrival_date"), None)
+        if arrival is None:
+            raise ApiError(400, "missing", "arrival_date is required")
+        first = core.date_shift(ev["start_date"], -1)
+        if not first <= arrival <= ev["end_date"]:
+            raise ApiError(
+                400,
+                "out_of_range",
+                "arrival_date must fall between {} and {}".format(first, ev["end_date"]),
+            )
+        return {
+            "name": pick("name", lambda v: core.clean_text(v, "name", max_len=core.LIMITS["name"], required=True), None),
+            "contact_name": pick(
+                "contact_name", lambda v: core.clean_text(v, "contact_name", max_len=core.LIMITS["name"], required=True), None
+            ),
+            "phone": pick("phone", lambda v: core.clean_phone(v, required=True), None),
+            "vendor_type": vendor_type,
+            "goods": pick("goods", lambda v: core.clean_text(v, "goods", max_len=core.LIMITS["vendor_goods"]), ""),
+            "spaces": pick("spaces", lambda v: core.clean_int(v, "spaces", lo=1, hi=10), 1),
+            "booth_detail": pick(
+                "booth_detail", lambda v: core.clean_text(v, "booth_detail", max_len=core.LIMITS["booth_detail"]), ""
+            ),
+            "power": pick("power", lambda v: core.clean_bool(v, "power"), False),
+            "arrival_date": arrival,
+            "notes": pick("notes", lambda v: core.clean_text(v, "notes", max_len=core.LIMITS["vendor_notes"]), ""),
+        }
+
+
     def _session_fields(self, body: dict, current: Optional[dict] = None) -> dict:
         def pick(key: str, cleaner: Callable) -> Any:
             if key in body:
@@ -606,7 +715,14 @@ class App:
 
     def h_health(self, req: Request) -> Response:
         return json_response(
-            200, {"ok": True, "app": APP_NAME, "version": VERSION, "setup_required": not self.get_event()}
+            200,
+            {
+                "ok": True,
+                "app": APP_NAME,
+                "version": VERSION,
+                "build": BUILD,
+                "setup_required": not self.get_event(),
+            },
         )
 
     def h_bootstrap(self, req: Request) -> Response:
@@ -874,21 +990,22 @@ class App:
             raise ApiError(404, "not_found", "No campsite registration with that code.")
         return row
 
-    def _camp_gate(self, req: Request) -> None:
-        """A campsite code alone opens its registration, so lookups by code are
-        throttled per address. Generous: phones at one ground share addresses."""
-        ok, retry = self.rate.hit("camp:{}".format(req.client_ip), 300, 60)
+    def _code_gate(self, req: Request, family: str) -> None:
+        """A campsite or vendor code alone opens its registration, so lookups
+        by code are throttled per address. Generous: phones at one ground
+        share addresses. Each family (camp, vendor) has its own allowance."""
+        ok, retry = self.rate.hit("{}:{}".format(family, req.client_ip), 300, 60)
         if not ok:
             raise ApiError(429, "rate_limited", "Too many requests, try again shortly.", retry_after=retry)
 
     def h_campsite_get(self, req: Request, code: str) -> Response:
         self.require_event()
-        self._camp_gate(req)
+        self._code_gate(req, "camp")
         return json_response(200, {"campsite": self.campsite_public(self._campsite_by_code(code))})
 
     def h_campsite_update(self, req: Request, code: str) -> Response:
         ev = self.require_event()
-        self._camp_gate(req)
+        self._code_gate(req, "camp")
         row = self._campsite_by_code(code)
         if row["status"] != "registered":
             raise ApiError(409, "bad_state", "Only a registration that is still waiting can be changed.")
@@ -915,7 +1032,7 @@ class App:
 
     def h_campsite_cancel(self, req: Request, code: str) -> Response:
         self.require_event()
-        self._camp_gate(req)
+        self._code_gate(req, "camp")
         row = self._campsite_by_code(code)
         if row["status"] != "registered":
             raise ApiError(409, "bad_state", "This registration can no longer be cancelled here; ask at the gate.")
@@ -925,6 +1042,113 @@ class App:
                 (core.utc_now_iso(self.now()), row["id"]),
             )
             self.audit(conn, "self", "campsite.cancel", code.upper())
+        return json_response(200, {"ok": True})
+
+    # ------------------------------------------------------------------ #
+    # Vendors (public: register, look up, change and cancel by code)
+    # ------------------------------------------------------------------ #
+
+    def h_vendor_create(self, req: Request) -> Response:
+        ev = self.require_event()
+        ok, retry = self.rate.hit("post:{}".format(req.client_ip), 60, 60)
+        if not ok:
+            raise ApiError(429, "rate_limited", "Too many requests, try again shortly.", retry_after=retry)
+        return self.create_vendor(req, ev, by="self")
+
+    def create_vendor(self, req: Request, ev: dict, *, by: str) -> Response:
+        """Register a vendor: by the vendor (`self`) or at the desk (`staff`)."""
+        fields = self._vendor_fields(req.body, ev)
+        for key in ("name", "contact_name", "phone", "vendor_type"):
+            if fields[key] is None:
+                raise ApiError(400, "missing", "{} is required".format(key))
+        now_iso = core.utc_now_iso(self.now())
+        with self.db.write() as conn:
+            for _ in range(8):
+                code = core.random_code(6)
+                if not conn.execute("SELECT 1 FROM vendors WHERE code = ?", (code,)).fetchone():
+                    break
+            else:
+                raise ApiError(500, "code_exhausted", "Could not allocate a vendor code")
+            conn.execute(
+                "INSERT INTO vendors (code, name, contact_name, phone, vendor_type, goods, spaces, booth_detail, "
+                "power, arrival_date, notes, status, created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?, ?)",
+                (
+                    code,
+                    fields["name"],
+                    fields["contact_name"],
+                    fields["phone"],
+                    fields["vendor_type"],
+                    fields["goods"],
+                    fields["spaces"],
+                    fields["booth_detail"],
+                    int(fields["power"]),
+                    fields["arrival_date"],
+                    fields["notes"],
+                    by,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = conn.execute("SELECT * FROM vendors WHERE code = ?", (code,)).fetchone()
+            self.audit(conn, by, "vendor.create", code)
+        # The desk goes straight to the record it just made, which is found by id.
+        return json_response(201, {"vendor": self.vendor_public(row, with_id=by == "staff")})
+
+    def _vendor_by_code(self, code: str):
+        if not re.fullmatch(r"[A-Z2-9]{6}", code.upper()):
+            raise ApiError(404, "not_found", "No vendor registration with that code.")
+        row = self.db.one("SELECT * FROM vendors WHERE code = ?", (code.upper(),))
+        if not row:
+            raise ApiError(404, "not_found", "No vendor registration with that code.")
+        return row
+
+    def h_vendor_get(self, req: Request, code: str) -> Response:
+        self.require_event()
+        self._code_gate(req, "vendor")
+        return json_response(200, {"vendor": self.vendor_public(self._vendor_by_code(code))})
+
+    def h_vendor_update(self, req: Request, code: str) -> Response:
+        ev = self.require_event()
+        self._code_gate(req, "vendor")
+        row = self._vendor_by_code(code)
+        if row["status"] != "registered":
+            raise ApiError(409, "bad_state", "Only a registration that is still waiting can be changed.")
+        fields = self._vendor_fields(req.body, ev, current=row)
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE vendors SET name = ?, contact_name = ?, phone = ?, vendor_type = ?, goods = ?, spaces = ?, "
+                "booth_detail = ?, power = ?, arrival_date = ?, notes = ?, updated_at = ? WHERE id = ?",
+                (
+                    fields["name"],
+                    fields["contact_name"],
+                    fields["phone"],
+                    fields["vendor_type"],
+                    fields["goods"],
+                    fields["spaces"],
+                    fields["booth_detail"],
+                    int(fields["power"]),
+                    fields["arrival_date"],
+                    fields["notes"],
+                    core.utc_now_iso(self.now()),
+                    row["id"],
+                ),
+            )
+            self.audit(conn, "self", "vendor.update", code.upper())
+        return json_response(200, {"vendor": self.vendor_public(self._vendor_by_code(code))})
+
+    def h_vendor_cancel(self, req: Request, code: str) -> Response:
+        self.require_event()
+        self._code_gate(req, "vendor")
+        row = self._vendor_by_code(code)
+        if row["status"] != "registered":
+            raise ApiError(409, "bad_state", "This registration can no longer be cancelled here; ask at vendor check-in.")
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE vendors SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                (core.utc_now_iso(self.now()), row["id"]),
+            )
+            self.audit(conn, "self", "vendor.cancel", code.upper())
         return json_response(200, {"ok": True})
 
     # ------------------------------------------------------------------ #
@@ -962,6 +1186,7 @@ class App:
         active_id = core.pick_active_session(sessions, rules, tz, now)
         counts = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM dancers GROUP BY status")}
         camp = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM campsites GROUP BY status")}
+        vend = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM vendors GROUP BY status")}
         return json_response(
             200,
             {
@@ -980,6 +1205,12 @@ class App:
                     "checked_in": camp.get("checked_in", 0),
                     "departed": camp.get("departed", 0),
                     "cancelled": camp.get("cancelled", 0),
+                },
+                "vendors": {
+                    "registered": vend.get("registered", 0),
+                    "checked_in": vend.get("checked_in", 0),
+                    "departed": vend.get("departed", 0),
+                    "cancelled": vend.get("cancelled", 0),
                 },
                 "royalty": self.db.one("SELECT COUNT(*) AS n FROM royalty WHERE status = 'active'")["n"],
                 "now": core.utc_now_iso(now),
@@ -1410,6 +1641,125 @@ class App:
             {"campsite": self.campsite_public(self.db.one("SELECT * FROM campsites WHERE id = ?", (campsite_id,)), with_id=True)},
         )
 
+    def h_staff_vendors(self, req: Request) -> Response:
+        self.require_staff(req)
+        self.require_event()
+        status = req.qs("status")
+        if status and status not in core.VENDOR_STATUS:
+            raise ApiError(400, "invalid", "Unknown status filter")
+        q = core.clean_text(req.qs("q", ""), "q", max_len=60).casefold()
+        sql = "SELECT * FROM vendors"
+        params: tuple = ()
+        if status:
+            sql += " WHERE status = ?"
+            params = (status,)
+        sql += " ORDER BY CASE status WHEN 'registered' THEN 0 WHEN 'checked_in' THEN 1 WHEN 'departed' THEN 2 ELSE 3 END, arrival_date, name, created_at"
+        rows = []
+        for r in self.db.all(sql, params):
+            if q:
+                hay = "{} {} {} {} {} {}".format(
+                    r["code"], r["name"], r["contact_name"], r["booth"], r["vendor_type"], r["goods"]
+                ).casefold()
+                if q not in hay:
+                    continue
+            rows.append(self.vendor_public(r, with_id=True))
+        return json_response(200, {"vendors": rows})
+
+    def h_staff_vendor_get(self, req: Request, vendor_id: int) -> Response:
+        self.require_staff(req)
+        self.require_event()
+        row = self.db.one("SELECT * FROM vendors WHERE id = ?", (vendor_id,))
+        if not row:
+            raise ApiError(404, "not_found", "No vendor registration with that id.")
+        return json_response(200, {"vendor": self.vendor_public(row, with_id=True)})
+
+    def h_staff_vendor_create(self, req: Request) -> Response:
+        self.require_staff(req)
+        return self.create_vendor(req, self.require_event(), by="staff")
+
+    def h_staff_vendor_update(self, req: Request, vendor_id: int) -> Response:
+        self.require_staff(req)
+        ev = self.require_event()
+        row = self.db.one("SELECT * FROM vendors WHERE id = ?", (vendor_id,))
+        if not row:
+            raise ApiError(404, "not_found", "No vendor registration with that id.")
+        if row["status"] == "cancelled":
+            raise ApiError(409, "bad_state", "Reopen a cancelled registration before editing it.")
+        body = req.body
+        updates = {}
+        if "booth" in body:
+            updates["booth"] = core.clean_text(body["booth"], "booth", max_len=core.LIMITS["booth"])
+        if any(k in body for k in ("name", "contact_name", "phone", "vendor_type", "goods", "spaces", "booth_detail", "power", "arrival_date", "notes")):
+            fields = self._vendor_fields(body, ev, current=row)
+            updates.update({k: fields[k] for k in fields})
+            updates["power"] = int(updates["power"])
+        if not updates:
+            raise ApiError(400, "invalid", "Nothing to update")
+        # The audit line names the fields whose stored value this edit changes.
+        changed = sorted(k for k in updates if updates[k] != row[k])
+        with self.db.write() as conn:
+            sets = ", ".join("{} = ?".format(k) for k in updates)
+            conn.execute(
+                "UPDATE vendors SET {}, updated_at = ? WHERE id = ?".format(sets),
+                tuple(updates.values()) + (core.utc_now_iso(self.now()), vendor_id),
+            )
+            detail = ",".join(changed) if changed else "no change"
+            self.audit(conn, "staff", "vendor.update", "{} {}".format(row["code"], detail))
+        return json_response(
+            200, {"vendor": self.vendor_public(self.db.one("SELECT * FROM vendors WHERE id = ?", (vendor_id,)), with_id=True)}
+        )
+
+    def h_staff_vendor_transition(self, req: Request, vendor_id: int, action: str) -> Response:
+        self.require_staff(req)
+        self.require_event()
+        row = self.db.one("SELECT * FROM vendors WHERE id = ?", (vendor_id,))
+        if not row:
+            raise ApiError(404, "not_found", "No vendor registration with that id.")
+        # States a registration must be in before each action is allowed.
+        allowed = {
+            "checkin": ("registered",),
+            "checkout": ("checked_in",),
+            "cancel": ("registered",),
+            "reopen": ("departed", "cancelled"),
+        }[action]
+        if row["status"] not in allowed:
+            state = row["status"].replace("_", " ")
+            if action == "checkin":
+                message = "This vendor is {} and is not waiting for check-in.".format(state)
+            else:
+                label = {"checkout": "checked out", "cancel": "cancelled", "reopen": "reopened"}[action]
+                message = "This vendor is {} and cannot be {} now.".format(state, label)
+            raise ApiError(409, "bad_state", message)
+        now_iso = core.utc_now_iso(self.now())
+        booth = row["booth"]
+        with self.db.write() as conn:
+            if action == "checkin":
+                if "booth" in req.body:
+                    booth = core.clean_text(req.body["booth"], "booth", max_len=core.LIMITS["booth"])
+                conn.execute(
+                    "UPDATE vendors SET status = 'checked_in', booth = ?, checked_in_at = ?, checked_out_at = NULL, updated_at = ? WHERE id = ?",
+                    (booth, now_iso, now_iso, vendor_id),
+                )
+            elif action == "checkout":
+                conn.execute(
+                    "UPDATE vendors SET status = 'departed', checked_out_at = ?, updated_at = ? WHERE id = ?",
+                    (now_iso, now_iso, vendor_id),
+                )
+            elif action == "cancel":
+                conn.execute(
+                    "UPDATE vendors SET status = 'cancelled', updated_at = ? WHERE id = ?", (now_iso, vendor_id)
+                )
+            else:
+                conn.execute(
+                    "UPDATE vendors SET status = 'registered', checked_in_at = NULL, checked_out_at = NULL, updated_at = ? WHERE id = ?",
+                    (now_iso, vendor_id),
+                )
+            self.audit(conn, "staff", "vendor." + action, row["code"])
+        return json_response(
+            200,
+            {"vendor": self.vendor_public(self.db.one("SELECT * FROM vendors WHERE id = ?", (vendor_id,)), with_id=True)},
+        )
+
     def h_staff_royalty_list(self, req: Request) -> Response:
         self.require_staff(req)
         self.require_event()
@@ -1687,6 +2037,10 @@ class App:
         r(("GET", re.compile(r"^/api/campsites/([^/]+)$"), self.h_campsite_get, ("code",)))
         r(("PATCH", re.compile(r"^/api/campsites/([^/]+)$"), self.h_campsite_update, ("code",)))
         r(("POST", re.compile(r"^/api/campsites/([^/]+)/cancel$"), self.h_campsite_cancel, ("code",)))
+        r(("POST", re.compile(r"^/api/vendors$"), self.h_vendor_create, None))
+        r(("GET", re.compile(r"^/api/vendors/([^/]+)$"), self.h_vendor_get, ("code",)))
+        r(("PATCH", re.compile(r"^/api/vendors/([^/]+)$"), self.h_vendor_update, ("code",)))
+        r(("POST", re.compile(r"^/api/vendors/([^/]+)/cancel$"), self.h_vendor_cancel, ("code",)))
         r(("POST", re.compile(r"^/api/staff/session$"), self.h_staff_login, None))
         r(("DELETE", re.compile(r"^/api/staff/session$"), self.h_staff_logout, None))
         r(("GET", re.compile(r"^/api/staff/summary$"), self.h_staff_summary, None))
@@ -1701,6 +2055,18 @@ class App:
         r(("GET", re.compile(r"^/api/staff/points$"), self.h_staff_points_list, None))
         r(("DELETE", re.compile(r"^/api/staff/points/(\d+)$"), self.h_staff_points_void, ("entry_id",)))
         r(("GET", re.compile(r"^/api/staff/campsites$"), self.h_staff_campsites, None))
+        r(("GET", re.compile(r"^/api/staff/vendors$"), self.h_staff_vendors, None))
+        r(("POST", re.compile(r"^/api/staff/vendors$"), self.h_staff_vendor_create, None))
+        r(("GET", re.compile(r"^/api/staff/vendors/(\d+)$"), self.h_staff_vendor_get, ("vendor_id",)))
+        r(("PATCH", re.compile(r"^/api/staff/vendors/(\d+)$"), self.h_staff_vendor_update, ("vendor_id",)))
+        r(
+            (
+                "POST",
+                re.compile(r"^/api/staff/vendors/(\d+)/(checkin|checkout|cancel|reopen)$"),
+                self.h_staff_vendor_transition,
+                ("vendor_id", "action"),
+            )
+        )
         r(("PATCH", re.compile(r"^/api/staff/campsites/(\d+)$"), self.h_staff_campsite_update, ("campsite_id",)))
         r(
             (
@@ -1802,10 +2168,17 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 length = int(length_header or 0)
             except ValueError:
+                self.close_connection = True
                 self._respond(Response(400, b'{"error":{"code":"bad_request","message":"Invalid Content-Length."}}', "application/json; charset=utf-8"))
                 return
             if length > MAX_BODY_BYTES:
                 self.close_connection = True
+                self._drain(length)
+                sys.stderr.write(
+                    "{} {} {} -> 413 (refused: declared {} bytes, limit {})\n".format(
+                        datetime.now(timezone.utc).strftime("%H:%M:%S"), method, self.path, length, MAX_BODY_BYTES
+                    )
+                )
                 self._respond(
                     Response(
                         413,
@@ -1819,6 +2192,32 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(self.app.handle(method, self.path, self.headers, raw, peer))
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
+
+    def _drain(self, length: int) -> int:
+        """Read and discard the body of a request that will be refused.
+
+        The answer then reaches a proxy after its last byte instead of racing
+        its write. Bounded by bytes and by time, so a sender that stops cannot
+        hold the thread: returns the number of bytes discarded."""
+        remaining = min(length, DRAIN_MAX_BYTES)
+        deadline = time.monotonic() + DRAIN_SECONDS
+        discarded = 0
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(min(remaining, 65536))
+                if not chunk:
+                    break
+                discarded += len(chunk)
+                remaining -= len(chunk)
+        except OSError:  # the time ran out, or the peer gave up: answer anyway
+            pass
+        finally:
+            self.connection.settimeout(self.timeout)
+        return discarded
 
     def _respond(self, resp: Response) -> None:
         self.send_response(resp.status)

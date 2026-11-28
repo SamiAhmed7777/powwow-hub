@@ -58,6 +58,9 @@ export const clearPass = () => store.del('pass');
 export const getCamp = () => store.get('camp', null);
 export const setCamp = (code) => store.set('camp', code);
 export const clearCamp = () => store.del('camp');
+export const getVendor = () => store.get('vendor', null);
+export const setVendor = (code) => store.set('vendor', code);
+export const clearVendor = () => store.del('vendor');
 
 // `token` authenticates a dancer's own pass; `staff` uses the device's staff
 // sign-in. A request carries at most one of them.

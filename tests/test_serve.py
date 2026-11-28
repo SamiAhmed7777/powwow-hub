@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from helpers import ROOT  # noqa: E402
+from powwow import api  # noqa: E402
 
 SETUP_KEY_SHAPE = re.compile(r"^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$")
 PIN = "246810"
@@ -117,7 +118,12 @@ class ServeEntryPoint(unittest.TestCase):
 
     def test_answers_health_over_a_real_socket(self):
         health = self.server.wait_for_health()
-        self.assertEqual(health, {"ok": True, "app": "Powwow Hub", "version": "1.0.1", "setup_required": True})
+        # The child was started from another directory: its build fingerprint must
+        # still be the one this test process computes for the same tree.
+        self.assertEqual(
+            health,
+            {"ok": True, "app": "Powwow Hub", "version": "1.0.1", "build": api.BUILD, "setup_required": True},
+        )
         # The database was created inside --data-dir, not in the working directory.
         self.assertTrue(os.path.exists(os.path.join(self.server.data_dir.name, "powwow.sqlite3")))
         self.assertEqual(os.listdir(self.server.cwd.name), [])
@@ -160,9 +166,10 @@ class LifecycleOverHTTP(unittest.TestCase):
     """One whole event, start to finish, through the production entry point.
 
     Setup, dancer registration and lookup, staff sign-in, a Grand Entry session,
-    check-in, placements and standings, royalty points, a campsite's whole
-    lifecycle, settings, a PIN change and sign-out. The server runs on the real
-    clock, so the session is created half an hour ahead.
+    check-in, placements and standings, royalty points, a camp's whole
+    lifecycle, a vendor's registration and check-in, settings, a PIN change and
+    sign-out. The server runs on the real clock, so the session is created half
+    an hour ahead.
     """
 
     def setUp(self):
@@ -331,6 +338,47 @@ class LifecycleOverHTTP(unittest.TestCase):
             self.assertEqual((status, data["campsite"]["status"]), (200, expected))
         self.assertEqual(data["campsite"]["spot"], "Row B 12")
 
+        # --- vendor: register, change, then check-in, out and reopen ------ #
+        status, data, _, _ = self.post(
+            "/api/vendors",
+            {"name": "Eagle Feather Trading", "contact_name": "Ada White", "phone": "4065550177", "vendor_type": "food", "arrival_date": today, "power": True},
+        )
+        self.assertEqual(status, 201, data)
+        vendor = data["vendor"]
+        vendor_code = vendor["code"]
+        status, _, _, _ = self.post("/api/vendors", {"name": "No phone", "vendor_type": "food", "arrival_date": today})
+        self.assertEqual(status, 400)
+        status, data, _, _ = self.get("/api/vendors/" + vendor_code)
+        self.assertEqual((status, data["vendor"]["name"], data["vendor"]["power"]), (200, "Eagle Feather Trading", True))
+        status, data, _, _ = self.server.request("PATCH", "/api/vendors/" + vendor_code, {"spaces": 2})
+        self.assertEqual((status, data["vendor"]["spaces"]), (200, 2))
+        status, data, _, _ = self.get("/api/staff/vendors?status=registered", token=staff)
+        self.assertEqual([v["code"] for v in data["vendors"]], [vendor_code])
+        vendor_id = data["vendors"][0]["id"]
+        self.assertEqual(data["vendors"][0]["created_by"], "self")
+        for action, expected in (("checkin", "checked_in"), ("checkout", "departed"), ("reopen", "registered")):
+            status, data, _, _ = self.post(
+                "/api/staff/vendors/{}/{}".format(vendor_id, action), {"booth": "B-7"} if action == "checkin" else None, token=staff
+            )
+            self.assertEqual(status, 200, (action, data))
+            status, data, _, _ = self.get("/api/vendors/" + vendor_code)
+            self.assertEqual((status, data["vendor"]["status"]), (200, expected))
+        self.assertEqual(data["vendor"]["booth"], "B-7")
+        status, data, _, _ = self.get("/api/staff/vendors?q=b-7", token=staff)
+        self.assertEqual([v["code"] for v in data["vendors"]], [vendor_code])
+        status, _, _, _ = self.post("/api/vendors/{}/cancel".format(vendor_code))
+        self.assertEqual(status, 200)
+        status, _, _, _ = self.post("/api/vendors/{}/cancel".format(vendor_code))
+        self.assertEqual(status, 409)  # a cancelled registration cannot be cancelled twice
+        status, data, _, _ = self.post(
+            "/api/staff/vendors", {"name": "Walk-up Frames", "contact_name": "Cal Blue", "phone": "4065550199", "vendor_type": "art", "arrival_date": today}, token=staff
+        )
+        self.assertEqual((status, data["vendor"]["created_by"]), (201, "staff"))
+        status, _, _, _ = self.get("/api/staff/vendors")
+        self.assertEqual(status, 401)  # the vendor list needs a staff token
+        status, data, _, _ = self.get("/api/staff/summary", token=staff)
+        self.assertEqual((data["campsites"]["cancelled"], data["vendors"]["cancelled"], data["vendors"]["registered"]), (1, 1, 1))
+
         # --- settings, PIN change, sign-out ------------------------------- #
         status, data, _, _ = self.server.request("PATCH", "/api/staff/event", {"rules": dict(boot["rules"], checkin=4)}, token=staff)
         self.assertEqual((status, data["event"]["rules"]["checkin"]), (200, 4))
@@ -347,7 +395,7 @@ class LifecycleOverHTTP(unittest.TestCase):
         status, audit, _, _ = self.get("/api/staff/audit", token=fresh)
         self.assertEqual(status, 200)
         actions = [row["action"] for row in audit["audit"]]
-        for expected in ("event.create", "dancer.create", "session.create", "checkin", "points.reverse", "campsite.checkin", "event.pin_change"):
+        for expected in ("event.create", "dancer.create", "session.create", "checkin", "points.reverse", "campsite.checkin", "vendor.create", "vendor.checkin", "event.pin_change"):
             self.assertIn(expected, actions, expected)
         status, data, _, _ = self.server.request("DELETE", "/api/staff/session", token=fresh)
         self.assertEqual((status, data), (200, {"ok": True}))

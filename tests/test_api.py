@@ -1,9 +1,12 @@
 """End-to-end tests of the HTTP layer through App.handle() plus a real socket."""
+import contextlib
 import http.client
 import io
 import json
+import pathlib
 import re
 import socket
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -16,8 +19,8 @@ from unittest import mock
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from helpers import PIN, SETUP_KEY, call, make_app  # noqa: E402
 
-from powwow import core  # noqa: E402
-from powwow.api import MAX_BODY_BYTES, serve  # noqa: E402
+from powwow import api, core, db  # noqa: E402
+from powwow.api import DRAIN_SECONDS, MAX_BODY_BYTES, serve  # noqa: E402
 
 PEER = "203.0.113.9"
 
@@ -84,6 +87,19 @@ class Base(unittest.TestCase):
         self.assertEqual(status, 201, data)
         return data["campsite"]
 
+    def vendor(self, **over):
+        body = {
+            "name": "Eagle Feather Trading",
+            "contact_name": "Ada White",
+            "phone": "4065550177",
+            "vendor_type": "food",
+            "arrival_date": "2026-08-14",
+        }
+        body.update(over)
+        status, data, _ = self.call("POST", "/api/vendors", body)
+        self.assertEqual(status, 201, data)
+        return data["vendor"]
+
     def checkin(self, dancer_id, session_id=1, force=None, token=None):
         body = {"dancer_id": dancer_id, "session_id": session_id}
         if force is not None:
@@ -94,7 +110,9 @@ class Base(unittest.TestCase):
 class TestSetupAndBootstrap(Base):
     def test_health_before_setup(self):
         data = self.ok("GET", "/api/health")
-        self.assertEqual(data, {"ok": True, "app": "Powwow Hub", "version": "1.0.1", "setup_required": True})
+        self.assertEqual(
+            data, {"ok": True, "app": "Powwow Hub", "version": "1.0.1", "setup_required": True, "build": api.BUILD}
+        )
 
     def test_bootstrap_before_setup(self):
         data = self.ok("GET", "/api/bootstrap")
@@ -124,7 +142,10 @@ class TestSetupAndBootstrap(Base):
         self.assertEqual((ev["name"], ev["start_date"], ev["tz"]), ("Eagle Creek", "2026-08-14", "America/Denver"))
         self.assertNotEqual(ev["pin_hash"], PIN)
         self.assertEqual(len(self.app.list_sessions()), 6)
-        self.assertEqual(len(self.app.list_categories()), 33)
+        self.assertEqual(len(self.app.list_categories()), 45)
+        names = [c["name"] for c in self.ok("GET", "/api/bootstrap")["categories"]]
+        self.assertIn("Adult Men's Chicken Dance", names)
+        self.assertIn("Adult Women's Specials", names)
 
     def test_setup_twice_conflicts(self):
         self.ready()
@@ -595,6 +616,255 @@ class TestCampsites(Base):
         self.err(404, "not_found", "PATCH", "/api/staff/campsites/999", {"spot": "A1"}, token=self.token)
 
 
+class TestVendors(Base):
+    def test_registration_returns_code(self):
+        self.ready()
+        vendor = self.vendor(power=True, spaces=2, goods="Fry bread and tacos", booth_detail="Trailer and canopy")
+        self.assertRegex(vendor["code"], r"^[A-Z2-9]{6}$")
+        self.assertEqual(vendor["status"], "registered")
+        self.assertEqual(
+            (vendor["name"], vendor["contact_name"], vendor["phone"]),
+            ("Eagle Feather Trading", "Ada White", "4065550177"),
+        )
+        self.assertEqual((vendor["vendor_type"], vendor["spaces"], vendor["power"]), ("food", 2, True))
+        self.assertEqual((vendor["goods"], vendor["booth_detail"]), ("Fry bread and tacos", "Trailer and canopy"))
+        self.assertEqual((vendor["arrival_date"], vendor["booth"], vendor["notes"]), ("2026-08-14", "", ""))
+        self.assertEqual(
+            (vendor["created_by"], vendor["created_at"], vendor["checked_in_at"]),
+            ("self", "2026-08-14T18:30:00Z", None),
+        )
+        self.assertNotIn("id", vendor)
+        row = self.ok("GET", "/api/staff/audit", token=self.token)["audit"][0]
+        self.assertEqual((row["actor"], row["action"], row["detail"]), ("self", "vendor.create", vendor["code"]))
+
+    def test_lookup_by_code(self):
+        self.ready()
+        vendor = self.vendor()
+        self.assertEqual(self.ok("GET", "/api/vendors/" + vendor["code"])["vendor"], vendor)
+        self.err(404, "not_found", "GET", "/api/vendors/ZZZZZZ")
+        self.err(404, "not_found", "GET", "/api/vendors/../etc")
+
+    def test_registration_validation(self):
+        self.ready()
+        good = {
+            "name": "Eagle Feather Trading",
+            "contact_name": "Ada White",
+            "phone": "4065550177",
+            "vendor_type": "food",
+            "arrival_date": "2026-08-14",
+        }
+        for missing in ("name", "contact_name", "phone", "vendor_type", "arrival_date"):
+            self.err(400, "missing", "POST", "/api/vendors", {k: v for k, v in good.items() if k != missing}, missing)
+        self.err(400, "invalid", "POST", "/api/vendors", dict(good, vendor_type="castle"))
+        self.err(400, "invalid", "POST", "/api/vendors", dict(good, phone="12345"))
+        self.err(400, "out_of_range", "POST", "/api/vendors", dict(good, spaces=0))
+        self.err(400, "out_of_range", "POST", "/api/vendors", dict(good, spaces=11))
+        self.err(400, "out_of_range", "POST", "/api/vendors", dict(good, arrival_date="2026-08-20"))
+        self.err(400, "too_long", "POST", "/api/vendors", dict(good, goods="x" * 201))
+        self.err(400, "too_long", "POST", "/api/vendors", dict(good, notes="x" * 301))
+        self.err(400, "too_long", "POST", "/api/vendors", dict(good, booth_detail="x" * 41))
+        # the day before the first session is a normal arrival day
+        self.assertEqual(self.ok("POST", "/api/vendors", dict(good, arrival_date="2026-08-13"))["vendor"]["arrival_date"], "2026-08-13")
+
+    def test_self_service_update_and_cancel(self):
+        self.ready()
+        vendor = self.vendor()
+        path = "/api/vendors/" + vendor["code"]
+        data = self.ok("PATCH", path, {"spaces": 3, "notes": "Arriving with a trailer", "booth": "A1"})
+        self.assertEqual((data["vendor"]["spaces"], data["vendor"]["notes"]), (3, "Arriving with a trailer"))
+        self.assertEqual(data["vendor"]["name"], "Eagle Feather Trading")  # untouched fields stay
+        self.assertEqual(data["vendor"]["code"], vendor["code"])
+        self.assertEqual(data["vendor"]["booth"], "")  # staff assign the booth at check-in
+        self.err(400, "invalid", "PATCH", path, {"spaces": "three"})
+        vendor_id = self.app.db.one("SELECT id FROM vendors WHERE code = ?", (vendor["code"],))["id"]
+        self.ok("POST", "/api/staff/vendors/{}/checkin".format(vendor_id), {"booth": "A12"}, token=self.token)
+        self.err(409, "bad_state", "PATCH", path, {"spaces": 3})
+        self.err(409, "bad_state", "POST", path + "/cancel")
+        self.assertEqual(self.ok("GET", path)["vendor"]["status"], "checked_in")
+        other = self.vendor(name="Birch Bark Books")
+        self.assertEqual(self.ok("POST", "/api/vendors/{}/cancel".format(other["code"])), {"ok": True})
+        self.assertEqual(self.ok("GET", "/api/vendors/" + other["code"])["vendor"]["status"], "cancelled")
+        actions = [r["action"] for r in self.ok("GET", "/api/staff/audit", token=self.token)["audit"]]
+        for action in ("vendor.cancel", "vendor.update", "vendor.create"):
+            self.assertIn(action, actions, action)
+
+    WALKUP = {"name": "Walk-up Frames", "contact_name": "Cal Blue", "phone": "4065550166", "vendor_type": "art", "arrival_date": "2026-08-14"}
+
+    def vendor_id(self, code):
+        return self.app.db.one("SELECT id FROM vendors WHERE code = ?", (code,))["id"]
+
+    def test_staff_list_needs_sign_in_and_filters(self):
+        self.ready()
+        a = self.vendor(name="Ann's Beadwork")
+        b = self.vendor(name="Bob's Tacos", arrival_date="2026-08-15")
+        self.err(401, "unauthorized", "GET", "/api/staff/vendors")
+        self.ok("POST", "/api/staff/vendors/{}/checkin".format(self.vendor_id(b["code"])), token=self.token)
+        everything = self.ok("GET", "/api/staff/vendors", token=self.token)["vendors"]
+        self.assertEqual([v["code"] for v in everything], [a["code"], b["code"]])  # waiting first
+        self.assertEqual([v["id"] for v in everything], [self.vendor_id(a["code"]), self.vendor_id(b["code"])])
+        checked_in = self.ok("GET", "/api/staff/vendors?status=checked_in", token=self.token)["vendors"]
+        self.assertEqual([v["code"] for v in checked_in], [b["code"]])
+        self.assertEqual(self.ok("GET", "/api/staff/vendors?status=cancelled", token=self.token)["vendors"], [])
+        self.assertEqual([v["code"] for v in self.ok("GET", "/api/staff/vendors?q=tacos", token=self.token)["vendors"]], [b["code"]])
+        self.assertEqual([v["code"] for v in self.ok("GET", "/api/staff/vendors?q=" + a["code"], token=self.token)["vendors"]], [a["code"]])
+        self.assertEqual(self.ok("GET", "/api/staff/vendors?q=zzz", token=self.token)["vendors"], [])
+        self.err(400, "invalid", "GET", "/api/staff/vendors?status=lost", token=self.token)
+
+    def test_staff_search_covers_what_a_vendor_sells(self):
+        self.ready()
+        a = self.vendor(name="Cedar Flutes", goods="Flutes and fry bread")
+        self.vendor(name="Drum Makers", goods="Drums")
+        found = self.ok("GET", "/api/staff/vendors?q=fry", token=self.token)["vendors"]
+        self.assertEqual([v["code"] for v in found], [a["code"]])
+
+    def test_staff_transitions(self):
+        self.ready()
+        vendor = self.vendor()
+        base = "/api/staff/vendors/{}".format(self.vendor_id(vendor["code"]))
+        self.err(401, "unauthorized", "POST", base + "/checkin", {"booth": "B-7"})
+        self.err(409, "bad_state", "POST", base + "/checkout", token=self.token)
+        data = self.ok("POST", base + "/checkin", {"booth": "B-7"}, token=self.token)["vendor"]
+        self.assertEqual((data["status"], data["booth"], data["checked_in_at"]), ("checked_in", "B-7", "2026-08-14T18:30:00Z"))
+        self.err(409, "bad_state", "POST", base + "/checkin", token=self.token)
+        self.clock.set(2026, 8, 16, 21, 0)
+        data = self.ok("POST", base + "/checkout", token=self.token)["vendor"]
+        self.assertEqual((data["status"], data["checked_out_at"]), ("departed", "2026-08-16T21:00:00Z"))
+        data = self.ok("POST", base + "/reopen", token=self.token)["vendor"]
+        self.assertEqual((data["status"], data["checked_in_at"], data["checked_out_at"]), ("registered", None, None))
+        self.assertEqual(self.ok("POST", base + "/checkin", token=self.token)["vendor"]["booth"], "B-7")  # remembered
+        self.err(409, "bad_state", "POST", base + "/cancel", token=self.token)  # an occupied booth leaves via checkout
+        self.ok("POST", base + "/checkout", token=self.token)
+        self.err(409, "bad_state", "POST", base + "/cancel", token=self.token)  # departed is not cancelled
+        self.assertEqual(self.ok("POST", base + "/reopen", token=self.token)["vendor"]["status"], "registered")
+        self.assertEqual(self.ok("POST", base + "/cancel", token=self.token)["vendor"]["status"], "cancelled")
+        self.err(409, "bad_state", "POST", base + "/cancel", token=self.token)
+        self.err(409, "bad_state", "PATCH", base, {"booth": "C1"}, token=self.token)
+        self.assertEqual(self.ok("POST", base + "/reopen", token=self.token)["vendor"]["status"], "registered")
+        self.err(404, "not_found", "POST", "/api/staff/vendors/999/checkin", token=self.token)
+        self.err(404, "not_found", "POST", base + "/dance", token=self.token)
+        self.err(400, "too_long", "POST", base + "/checkin", {"booth": "x" * 25}, token=self.token)
+        self.assertEqual(self.ok("POST", base + "/checkin", {"booth": ""}, token=self.token)["vendor"]["booth"], "")  # blank is allowed
+        actions = [r["action"] for r in self.ok("GET", "/api/staff/audit", token=self.token)["audit"]]
+        for action in ("vendor.cancel", "vendor.reopen", "vendor.checkout", "vendor.checkin"):
+            self.assertIn(action, actions, action)
+
+    def test_staff_edit_and_walk_up_registration(self):
+        self.ready()
+        vendor = self.vendor()
+        base = "/api/staff/vendors/{}".format(self.vendor_id(vendor["code"]))
+        data = self.ok("PATCH", base, {"booth": "A1", "spaces": 9, "power": True}, token=self.token)["vendor"]
+        self.assertEqual((data["booth"], data["spaces"], data["power"], data["name"]), ("A1", 9, True, "Eagle Feather Trading"))
+        # The audit line names only the fields whose stored value changed.
+        row = self.ok("GET", "/api/staff/audit", token=self.token)["audit"][0]
+        self.assertEqual((row["action"], row["detail"]), ("vendor.update", vendor["code"] + " booth,power,spaces"))
+        self.ok("PATCH", base, {"booth": "A1", "spaces": 9, "power": True}, token=self.token)  # same values again
+        row = self.ok("GET", "/api/staff/audit", token=self.token)["audit"][0]
+        self.assertEqual((row["action"], row["detail"]), ("vendor.update", vendor["code"] + " no change"))
+        self.err(400, "invalid", "PATCH", base, {}, token=self.token)
+        self.err(400, "out_of_range", "PATCH", base, {"spaces": 40}, token=self.token)
+        self.err(400, "invalid", "PATCH", base, {"vendor_type": "castle"}, token=self.token)
+        self.err(404, "not_found", "PATCH", "/api/staff/vendors/999", {"booth": "A1"}, token=self.token)
+        self.err(401, "unauthorized", "PATCH", base, {"booth": "A2"})
+        made = self.ok("POST", "/api/staff/vendors", self.WALKUP, token=self.token)["vendor"]
+        self.assertRegex(made["code"], r"^[A-Z2-9]{6}$")
+        self.assertEqual((made["status"], made["created_by"], made["vendor_type"]), ("registered", "staff", "art"))
+        self.assertIsInstance(made["id"], int)  # the desk goes straight to the record
+        found = self.ok("GET", "/api/staff/vendors/{}".format(made["id"]), token=self.token)["vendor"]
+        self.assertEqual((found["code"], found["name"]), (made["code"], made["name"]))
+        self.err(401, "unauthorized", "GET", "/api/staff/vendors/{}".format(made["id"]))
+        self.err(404, "not_found", "GET", "/api/staff/vendors/999", token=self.token)
+        self.err(401, "unauthorized", "POST", "/api/staff/vendors", self.WALKUP)
+        self.err(400, "invalid", "POST", "/api/staff/vendors", dict(self.WALKUP, vendor_type="castle"), token=self.token)
+        row = self.ok("GET", "/api/staff/audit", token=self.token)["audit"][0]
+        self.assertEqual((row["actor"], row["action"], row["detail"]), ("staff", "vendor.create", made["code"]))
+
+    def test_summary_counts_vendors(self):
+        self.ready()
+        empty = {"registered": 0, "checked_in": 0, "departed": 0, "cancelled": 0}
+        self.assertEqual(self.ok("GET", "/api/staff/summary", token=self.token)["vendors"], empty)
+        a, b, c, d = (self.vendor(name=n) for n in "ABCD")
+        self.ok("POST", "/api/staff/vendors/{}/checkin".format(self.vendor_id(b["code"])), token=self.token)
+        c_base = "/api/staff/vendors/{}".format(self.vendor_id(c["code"]))
+        self.ok("POST", c_base + "/checkin", token=self.token)
+        self.ok("POST", c_base + "/checkout", token=self.token)
+        self.ok("POST", "/api/staff/vendors/{}/cancel".format(self.vendor_id(d["code"])), token=self.token)
+        self.assertEqual(
+            self.ok("GET", "/api/staff/summary", token=self.token)["vendors"],
+            {"registered": 1, "checked_in": 1, "departed": 1, "cancelled": 1},
+        )
+        self.assertEqual(a["status"], "registered")
+
+    def test_lookup_by_code_is_throttled_per_address(self):
+        # The code alone opens a registration (phone and notes included), so
+        # guessing is rate limited while a busy ground sharing one address is not.
+        self.ready()
+        for _ in range(300):
+            self.err(404, "not_found", "GET", "/api/vendors/ZZZZZZ")
+        data, resp = self.err(429, "rate_limited", "GET", "/api/vendors/ZZZZZZ")
+        self.assertEqual(resp.headers["Retry-After"], str(data["error"]["retry_after"]))
+        self.err(429, "rate_limited", "PATCH", "/api/vendors/ZZZZZZ", {"spaces": 2})
+        self.err(404, "not_found", "GET", "/api/campsites/ZZZZZZ")  # campsites keep their own allowance
+        self.err(404, "not_found", "GET", "/api/vendors/ZZZZZZ", peer="198.51.100.4")
+
+    def test_registration_shares_the_anonymous_write_limit(self):
+        self.ready()
+        body = dict(self.WALKUP, contact_name="Dee Ray")
+        for _ in range(60):
+            self.ok("POST", "/api/vendors", body)
+        self.err(429, "rate_limited", "POST", "/api/vendors", body)
+        camp = {"lead_name": "John Bear", "phone": "4065550199", "party_size": 4, "unit_type": "rv", "arrival_date": "2026-08-14"}
+        self.err(429, "rate_limited", "POST", "/api/campsites", camp)  # one allowance for every anonymous write
+        self.assertEqual(self.app.db.one("SELECT COUNT(*) AS n FROM vendors")["n"], 60)
+
+    def test_a_taken_code_is_skipped(self):
+        self.ready()
+        self.vendor()
+        taken = self.app.db.one("SELECT code FROM vendors")["code"]
+        with mock.patch.object(core, "random_code", side_effect=[taken, taken, "XYZ234"]):
+            second = self.vendor(name="Second Vendor")
+        self.assertEqual(second["code"], "XYZ234")
+
+    def test_needs_a_set_up_event(self):
+        body = {"name": "Eagle Feather Trading", "contact_name": "Ada White", "phone": "4065550177", "vendor_type": "food", "arrival_date": "2026-08-14"}
+        self.err(409, "not_setup", "POST", "/api/vendors", body)
+        self.err(409, "not_setup", "GET", "/api/vendors/AB234C")
+
+    def test_existing_database_gains_the_vendors_table(self):
+        # A database written before vendors existed: this schema without the
+        # vendors table, already marked as schema version 1, with one camper
+        # in it. Opening it must add the table and change nothing else.
+        start = db.SCHEMA.index("CREATE TABLE IF NOT EXISTS vendors")
+        end = db.SCHEMA.index("CREATE TABLE IF NOT EXISTS audit")
+        path = str(pathlib.Path(self._tmp.name) / "old.sqlite3")
+        conn = sqlite3.connect(path)
+        conn.executescript(db.SCHEMA[:start] + db.SCHEMA[end:])
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute(
+            "INSERT INTO campsites (code, lead_name, phone, party_size, unit_type, arrival_date, created_at, updated_at)"
+            " VALUES ('AB234C', 'May Little Owl', '4065550142', 4, 'tipi', '2026-08-14',"
+            " '2026-08-01T12:00:00Z', '2026-08-01T12:00:00Z')"
+        )
+        conn.commit()
+        conn.close()
+        database = db.Database(path)
+        tables = [r[0] for r in database.all("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        self.assertIn("vendors", tables)
+        self.assertEqual(database.one("PRAGMA user_version")[0], 1)
+        camper = database.one("SELECT lead_name, party_size, status FROM campsites WHERE code = 'AB234C'")
+        self.assertEqual(tuple(camper), ("May Little Owl", 4, "registered"))  # the old rows are untouched
+        columns = [r["name"] for r in database.all("PRAGMA table_info(vendors)")]
+        self.assertEqual(columns[:3] + columns[-2:], ["id", "code", "name", "checked_in_at", "checked_out_at"])
+        with database.write() as c:
+            c.execute(
+                "INSERT INTO vendors (code, name, contact_name, phone, vendor_type, arrival_date, created_at, updated_at)"
+                " VALUES ('CD567E', 'Eagle Feather Trading', 'Ada White', '4065550177', 'food', '2026-08-14',"
+                " '2026-08-01T12:00:00Z', '2026-08-01T12:00:00Z')"
+            )
+        vendor = database.one("SELECT status, spaces, power FROM vendors WHERE code = 'CD567E'")
+        self.assertEqual(tuple(vendor), ("registered", 1, 0))  # the new table takes a row, defaults and all
+        database.close()
+
+
 class TestStaffAdmin(Base):
     def test_sessions_crud(self):
         self.ready()
@@ -617,11 +887,11 @@ class TestStaffAdmin(Base):
     def test_categories_crud(self):
         self.ready()
         made = self.ok("POST", "/api/staff/categories", {"division": "Women's", "age_group": "Adult (18-54)", "style": "Buckskin", "name": "Adult Women's Buckskin"}, token=self.token)["category"]
-        self.assertEqual(made["id"], 34)
+        self.assertEqual(made["id"], 46)  # 45 starter categories are seeded first
         self.err(400, "invalid", "POST", "/api/staff/categories", {"division": "W", "age_group": "A", "style": "S", "name": "x"}, token=self.token)
         self.err(400, "missing", "POST", "/api/staff/categories", {"division": "Women's", "age_group": "Adult (18-54)", "style": "Buckskin"}, token=self.token)
-        self.ok("PATCH", "/api/staff/categories/34", {"name": "Adult Women's Buckskin Dress"}, token=self.token)
-        self.assertEqual(self.ok("DELETE", "/api/staff/categories/34", token=self.token), {"deleted": True})
+        self.ok("PATCH", "/api/staff/categories/46", {"name": "Adult Women's Buckskin Dress"}, token=self.token)
+        self.assertEqual(self.ok("DELETE", "/api/staff/categories/46", token=self.token), {"deleted": True})
         self.register()
         self.assertEqual(self.ok("DELETE", "/api/staff/categories/1", token=self.token), {"archived": True})
         self.err(400, "invalid", "POST", "/api/dancers", {"first_name": "A", "last_name": "B", "category_id": 1})
@@ -635,7 +905,7 @@ class TestStaffAdmin(Base):
         event = self.ok("GET", "/api/staff/event", token=self.token)
         self.assertEqual(event["event"]["rules"], core.DEFAULT_RULES)
         self.assertEqual(len(event["sessions"]), 6)
-        self.assertEqual(len(event["categories"]), 33)
+        self.assertEqual(len(event["categories"]), 45)
         data = self.ok("PATCH", "/api/staff/event", {"name": "Renamed", "rules": dict(core.DEFAULT_RULES, checkin=10, checkin_opens_min=90)}, token=self.token)
         self.assertEqual(data["event"]["name"], "Renamed")
         self.assertEqual(data["event"]["rules"]["checkin"], 10)
@@ -780,17 +1050,102 @@ class TestHTTPServer(unittest.TestCase):
         self.assertEqual(resp.read(), b"")
         conn.close()
 
-    def test_oversized_body_is_refused(self):
-        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+    def _response(self, sock):
+        """Read one whole response (head and body) from a raw socket."""
+        head = b""
+        while b"\r\n\r\n" not in head:
+            part = sock.recv(4096)
+            self.assertTrue(part, "connection closed before the head ended")
+            head += part
+        head, _, rest = head.partition(b"\r\n\r\n")
+        size = int(re.search(br"Content-Length: (\d+)", head).group(1))
+        while len(rest) < size:
+            part = sock.recv(4096)
+            self.assertTrue(part, "connection closed before the body ended")
+            rest += part
+        return head + b"\r\n\r\n" + rest
+
+    def _oversized(self, declared):
+        """Open a connection and send the head of an oversized POST plus its first 100 bytes."""
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(sock.close)
         sock.sendall(
-            b"POST /api/dancers HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (MAX_BODY_BYTES + 1)
+            b"POST /api/dancers HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % declared
             + b"x" * 100
         )
-        time.sleep(0.2)
-        head = sock.recv(4096).decode()
-        sock.close()
-        self.assertTrue(head.startswith("HTTP/1.1 413"), head[:80])
-        self.assertIn("too_large", head)
+        return sock
+
+    def test_oversized_body_is_refused(self):
+        declared = MAX_BODY_BYTES + 1
+        sock = self._oversized(declared)
+        sock.sendall(b"x" * (declared - 100))
+        head = self._response(sock)
+        self.assertTrue(head.startswith(b"HTTP/1.1 413"), head[:80])
+        self.assertIn(b"too_large", head)
+
+    def test_oversized_body_is_answered_only_after_it_arrives(self):
+        """A proxy that is still uploading gets the 413 after its last byte, never
+        mid-upload: an early answer races its write."""
+        declared = MAX_BODY_BYTES + 4600
+        sock = self._oversized(declared)
+        sock.settimeout(0.4)
+        with self.assertRaises(socket.timeout):
+            sock.recv(4096)  # nothing yet: the server is waiting for the rest
+        sock.settimeout(10)
+        sock.sendall(b"x" * (declared - 100))
+        head = self._response(sock)
+        self.assertTrue(head.startswith(b"HTTP/1.1 413"), head[:80])
+        self.assertEqual(sock.recv(1024), b"")  # closed after the answer
+
+    def test_oversized_body_whose_rest_never_comes_is_still_refused(self):
+        """The wait is bounded: a sender that stops mid-upload is answered within the drain bound."""
+        declared = MAX_BODY_BYTES + 4600
+        sock = self._oversized(declared)
+        started = time.monotonic()
+        try:
+            head = self._response(sock)
+        except TimeoutError:  # the socket's own 10 s, well past the bound asserted below
+            self.fail("no answer within %s seconds: the wait for the rest is not bounded" % sock.gettimeout())
+        waited = time.monotonic() - started
+        self.assertTrue(head.startswith(b"HTTP/1.1 413"), head[:80])
+        self.assertGreaterEqual(waited, DRAIN_SECONDS * 0.5)
+        self.assertLess(waited, DRAIN_SECONDS + 5)
+
+    def test_refused_body_is_logged(self):
+        """The refusal leaves a line in the journal, as every answered request does."""
+        declared = MAX_BODY_BYTES + 4600
+        sink = io.StringIO()
+        with contextlib.redirect_stderr(sink):
+            sock = self._oversized(declared)
+            try:
+                sock.sendall(b"x" * (declared - 100))
+            except ConnectionError:
+                pass  # a server that answers without reading may already have closed
+            self._response(sock)
+            line = None
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                line = next((l for l in sink.getvalue().splitlines() if "-> 413" in l), None)
+                if line:
+                    break
+                time.sleep(0.02)
+        self.assertIsNotNone(line)
+        self.assertRegex(
+            line,
+            r"^\d\d:\d\d:\d\d POST /api/dancers -> 413 \(refused: declared %d bytes, limit %d\)$" % (declared, MAX_BODY_BYTES),
+        )
+
+    def test_invalid_content_length_closes_the_connection(self):
+        """Nothing was read, so the bytes that follow must not be taken as a next request."""
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(sock.close)
+        sock.sendall(
+            b"POST /api/dancers HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: abc\r\n\r\n"
+            b"GET /api/health HTTP/1.1\r\nHost: x\r\n\r\n"
+        )
+        head = self._response(sock)
+        self.assertTrue(head.startswith(b"HTTP/1.1 400"), head[:80])
+        self.assertEqual(sock.recv(1024), b"")  # closed: no second answer
 
     def test_chunked_body_is_refused(self):
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)

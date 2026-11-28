@@ -12,7 +12,9 @@
   --line: #e4d9c8;
   --brand: #9a2b1c;
   --brand-ink: #ffffff;
-  --accent: #0e6a6a;
+  /* The accent is the brand red: links, the focus ring and the "next session" edge. It
+     forwards to --brand instead of repeating a hex, so the two cannot drift apart. */
+  --accent: var(--brand);
   --ok: #1d6b3d;
   --ok-bg: #e2f2e6;
   --warn: #7a5200;
@@ -39,7 +41,7 @@
     --line: #443932;
     --brand: #f0836d;
     --brand-ink: #2a0d08;
-    --accent: #6fcfcf;
+    /* --accent is not repeated here: it forwards to --brand, so it follows the dark red. */
     --ok: #7fd9a4;
     --ok-bg: #173326;
     --warn: #f6c85a;
@@ -134,7 +136,8 @@ a { color: var(--accent); }
   background: var(--tab-bg);
   border-top: 1px solid var(--line);
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   padding-bottom: env(safe-area-inset-bottom);
 }
 .tabbar a {
@@ -369,7 +372,9 @@ textarea { min-height: 80px; resize: vertical; }
 .pass-id h1, .pass-id h2 { overflow-wrap: anywhere; }
 /* A six-character code must stay on one line beside the code box on a phone. */
 .pass .big-number.mono { font-size: 1.75rem; white-space: nowrap; }
-.camp-status { margin-top: 12px; margin-bottom: 8px; }
+/* The same on a staff record page, where the code sits beside a QR box. */
+.card .big-number.mono { font-size: 1.75rem; white-space: nowrap; }
+.pass-status { margin-top: 12px; margin-bottom: 8px; }
 .big-number {
   font-size: 2.75rem;
   font-weight: 800;
@@ -470,6 +475,14 @@ details.card[open] summary { margin-bottom: 12px; }
 .tabs button[aria-selected="true"] { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
 /* The count on a selected tab must follow the filled tab's ink, not --ink-2. */
 .tabs button[aria-selected="true"] .muted { color: inherit; }
+/* Four tabs with a count each sit side by side on two lines, instead of
+   scrolling out of sight in a strip that shows no scrollbar. Narrower
+   screens keep the scrolling strip. */
+@media (min-width: 340px) {
+  .tabs.four { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .tabs.four button { padding: 7px 2px; font-size: 0.8125rem; line-height: 1.15; text-align: center; }
+  .tabs.four .muted { display: block; font-size: 0.75rem; }
+}
 
 .audit { padding-left: 20px; margin: 0; }
 .audit li { padding: 6px 0; border-bottom: 1px solid var(--line); }

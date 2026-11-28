@@ -1,7 +1,7 @@
 {
   "name": "Powwow Hub",
   "short_name": "Powwow",
-  "description": "Grand Entry times, dancer check-in, contest points and campsite registration.",
+  "description": "Grand Entry times, dancer check-in, contest points, campsite and vendor registration.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

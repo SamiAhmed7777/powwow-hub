@@ -58,6 +58,10 @@ LIMITS = {
     "unit_detail": 40,
     "campsite_notes": 300,
     "spot": 24,
+    "booth": 24,
+    "booth_detail": 40,
+    "vendor_goods": 200,
+    "vendor_notes": 300,
     "points_note": 120,
     "staff_label": 40,
 }
@@ -65,6 +69,9 @@ LIMITS = {
 DANCER_STATUSES = ("active", "withdrawn")
 CAMP_STATUS = ("registered", "checked_in", "departed", "cancelled")
 UNIT_TYPES = ("tent", "rv", "tipi", "van", "other")
+# A vendor moves through the same arrival states as a campsite.
+VENDOR_STATUS = ("registered", "checked_in", "departed", "cancelled")
+VENDOR_TYPES = ("food", "jewelry", "art", "clothing", "music", "info", "other")
 SESSION_STATUSES = ("upcoming", "checkin_open", "live", "closed")
 POINTS_REASONS = {
     "dancer": ("checkin", "place", "manual"),
@@ -78,9 +85,10 @@ STAFF_SESSION_SECONDS = 12 * 3600
 # Contest categories are seeded from these building blocks at first setup and
 # are fully editable afterwards (every powwow draws its own lines).
 DIVISIONS = (("M", "Men's"), ("W", "Women's"), ("X", "Co-ed"))
+# Chicken Dance is listed under the Men's styles; Specials closes each division's list.
 STYLES = {
-    "M": ("Northern Traditional", "Southern Traditional", "Grass Dance", "Fancy Dance"),
-    "W": ("Northern Traditional", "Southern Traditional", "Jingle Dress", "Fancy Shawl"),
+    "M": ("Northern Traditional", "Southern Traditional", "Grass Dance", "Fancy Dance", "Chicken Dance", "Specials"),
+    "W": ("Northern Traditional", "Southern Traditional", "Jingle Dress", "Fancy Shawl", "Specials"),
     "X": ("All styles",),
 }
 AGE_GROUPS = (
@@ -335,29 +343,40 @@ def qr_payload(kind: str, ident: Any) -> str:
         return "{}-D-{}".format(QR_PREFIX, int(ident))
     if kind == "campsite":
         return "{}-C-{}".format(QR_PREFIX, ident)
+    if kind == "vendor":
+        return "{}-V-{}".format(QR_PREFIX, ident)
     raise ValueError("unknown qr kind: {}".format(kind))
 
 
-_QR_RE = re.compile(
-    r"^\s*(?:PWH|PWH1)-(D|C)-([1-9]\d{0,5}|[A-Z2-9]{6})\s*$", re.IGNORECASE
-)
+# Kind letter, then a contestant number (at most six digits, no leading zero)
+# or a six-character campsite or vendor code. Plain ASCII only, and only
+# spaces, tabs and line breaks are forgiven at the two ends: exactly what the
+# browser reads (parseQr() in static/js/qr.js).
+_QR_RE = re.compile(r"^(?:PWH|PWH1)-(D|C|V)-([1-9][0-9]{0,5}|[A-Z2-9]{6})$", re.IGNORECASE | re.ASCII)
+_QR_EDGES = " \t\r\n\f\v"
+
+_QR_KINDS = {"D": "dancer", "C": "campsite", "V": "vendor"}
 
 
 def parse_qr(text: str) -> Optional[dict]:
-    """Return {kind, number|code} for a valid pass QR payload, else None."""
+    """Return {kind, number|code} for a valid pass QR payload, else None.
+
+    The kind letter is what tells a code from a contestant number, so a
+    code made of digits only is still a code.
+    """
     if not isinstance(text, str):
         return None
-    m = _QR_RE.match(text)
+    m = _QR_RE.match(text.strip(_QR_EDGES))
     if not m:
         return None
-    kind = "dancer" if m.group(1).upper() == "D" else "campsite"
+    kind = _QR_KINDS[m.group(1).upper()]
     ident = m.group(2).upper()
     if kind == "dancer":
         if not ident.isdigit():
             return None
         return {"kind": "dancer", "number": int(ident)}
-    if not ident.isdigit() and len(ident) == 6:
-        return {"kind": "campsite", "code": ident}
+    if _CODE_RE.match(ident):
+        return {"kind": kind, "code": ident}
     return None
 
 
