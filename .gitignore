@@ -9,7 +9,7 @@ data/
 *.sqlite3-wal
 *.sqlite3-shm
 
-# build output
+# build output (bin/ holds a staged copy of the app)
 bin/
 
 # deploy evidence transcripts (local proof; Caddyfile copies stay out of git)

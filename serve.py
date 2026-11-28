@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Production entry point: run Powwow Hub from the directory this file lives in.
 
-The systemd unit (deploy/powwow-hub.service) starts this script by absolute
+The systemd unit (deploy/powwow-hub.service.template, rendered by deploy/install.sh) starts this script by absolute
 path, so it has to work from any working directory and with nothing installed:
 the app uses only the Python standard library.
 """

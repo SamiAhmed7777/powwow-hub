@@ -137,7 +137,7 @@ directory, and delete it after the event if the organizers do not need it.
 python3 -m unittest discover -s tests
 ```
 
-139 tests on Python 3.12 and 3.14: core rules, every API route including the
+162 tests on Python 3.12 and 3.14: core rules, every API route including the
 permission boundaries (and a database written before the vendors table
 existed, which must gain it without losing a row), the real HTTP socket
 server, the production entry point (`serve.py` started as a subprocess,
@@ -145,11 +145,105 @@ including one whole event over real HTTP: setup, registration, check-in,
 points, royalty, campsite and vendor lifecycle, PIN change, sign-out), the
 front-end sources (`tests/test_frontend.py`: routes, the QR grammar shared
 with the server, labels, no inline style or handler, the phone-width rules),
-the build fingerprint (`tests/test_build.py`), and a WCAG contrast audit of
+the build fingerprint (`tests/test_build.py`), a WCAG contrast audit of
 the colour tokens in both themes (`tests/test_contrast.py` reads the served
-`app.css`).
+`app.css`), the page's head naming the event rather than the app
+(`tests/test_page_meta.py`), and the deployment configuration, the unit
+template and the installer agreeing with each other
+(`tests/test_deploy_config.py`).
 
 ## Install it on your own server
 
-The installation for a plain Linux server lives in `deploy/install.sh`, with
-its values in `deploy/config.env`.
+Nothing special is needed: systemd, the usual Linux tools (coreutils, shadow-utils
+for `useradd`, and `curl` for the health check). There is no deployment tool to
+install and no DNS API to hold credentials for.
+
+```
+sudo deploy/install.sh --dry-run          # print the plan, change nothing
+sudo deploy/install.sh                    # install it
+```
+
+The script creates the unprivileged `powwow` user, lays the app down under
+`/opt/powwow-hub/releases/<stamp>` behind a `current` symlink, writes the
+systemd unit from `deploy/powwow-hub.service.template`, starts the service, and
+prints the one-time setup key and the URL to open.
+
+It refuses to touch an installation that already exists, so it can never
+overwrite a running instance. That also means it is an installer, not an
+upgrader: to put a new version in place, use whatever tooling already deploys
+your services, pointed at `deploy/powwow-hub.service.template` (or at the app's
+entry point, `serve.py`).
+
+### Where the values come from
+
+`deploy/config.env` holds the defaults, one per line, and they describe a real
+deployment rather than placeholders. The order of precedence is:
+
+1. a flag (`--domain`, `--port`, `--prefix`, `--data-dir`, `--unit-dir`)
+2. the environment (`POWWOW_DOMAIN=… sudo -E deploy/install.sh`)
+3. `deploy/config.env`
+
+There is no fourth level: if a value is missing from all three, the installer
+refuses and says which one, before it changes anything.
+
+The variables are the domain the site answers on, the app's name, the address
+and port it listens on (the loopback only), where it is installed, where the
+database lives, the service user, the service name, and where systemd keeps the
+unit files.
+
+### The reverse proxy
+
+The app speaks plain HTTP on the loopback and nothing else. Anything that faces
+the internet belongs in front of it. Caddy:
+
+```
+powwow.example.com {
+	reverse_proxy 127.0.0.1:8830
+}
+```
+
+nginx:
+
+```
+server {
+	listen 443 ssl;
+	server_name powwow.example.com;
+	location / { proxy_pass http://127.0.0.1:8830; }
+}
+```
+
+Point your DNS at the server, and keep the request-body cap on the public
+site if the instance faces the internet.
+
+### The first run
+
+The first visit claims the instance. The one-time setup key is printed by:
+
+```
+sudo -u powwow /usr/bin/python3 /opt/powwow-hub/current/app/serve.py \
+  --data-dir /var/lib/powwow-hub --print-setup-key
+```
+
+It is needed once, by the person setting the event up, and it is not a password
+for the site. To start over for another event: stop the service, delete the
+files in the data directory, start it again, and read a new key.
+
+### Backups and the end of the event
+
+The database holds names and phone numbers of dancers, campers and vendors. Back
+up the data directory, and delete it after the event if the organizers do not
+need it. If the instance faces the public internet, review the anonymous
+endpoints first: dancer, campsite and vendor registration accept writes from
+anyone who can reach the server.
+
+## Deploying from an organisation's own tooling (optional)
+
+This repository carries no organisation-specific deployment scripts. The ones
+this project was developed with need a deployment tool, a DNS command and a
+private network that most installations do not have, so they are kept outside
+this repository, next to the tooling they belong to. The install above is the
+path that needs none of that.
+
+If your organisation already deploys services with its own tool, point it at
+`deploy/powwow-hub.service.template` (fill in the placeholders from
+`deploy/config.env`) or at the app's own entry point, `serve.py`.

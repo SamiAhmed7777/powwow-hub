@@ -1,0 +1,32 @@
+# powwow-hub.service.template — the systemd unit, with the deployment's paths left open.
+#
+# deploy/install.sh fills the placeholders from deploy/config.env and writes the unit to
+# /etc/systemd/system/. The rendered unit is what the service actually runs under.
+#
+# The machine this was developed on stages this file from deploy/ instead, because its
+# deployment tool owns the unit. Either way the unit itself is the same.
+
+[Unit]
+Description=@APP_NAME@ (pow wow Grand Entry, dancer and campsite app)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@INSTALL_DIR@/current/app
+# Optional overrides (POWWOW_SETUP_KEY, POWWOW_PORT, ...). Absent by default.
+EnvironmentFile=-@ENV_FILE@
+ExecStart=/usr/bin/python3 @INSTALL_DIR@/current/app/serve.py --host @BIND@ --port @PORT@ --data-dir @DATA_DIR@
+Restart=always
+RestartSec=5
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=@DATA_DIR@
+
+[Install]
+WantedBy=multi-user.target
