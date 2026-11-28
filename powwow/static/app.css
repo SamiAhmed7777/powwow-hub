@@ -31,8 +31,11 @@
   --radius: 14px;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
+/* The scheme is the reader's choice. The boot script in the page head sets
+   data-theme on <html> before the first paint, so the page never flashes the other
+   scheme, and the toggle in the top bar changes it. There is no media query here:
+   the choice is the choice, and it does not change when the system does. */
+:root[data-theme="dark"] {
     --bg: #2a1013;
     --surface: #381618;
     --surface-2: #471d20;
@@ -53,7 +56,6 @@
     --tab-ink: #d8aaa6;
     --tab-bg: #381618;
     --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 4px 16px rgb(0 0 0 / 0.3);
-  }
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -511,3 +513,23 @@ details.card[open] summary { margin-bottom: 12px; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* The theme toggle in the top bar. */
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.theme-toggle:hover { color: var(--brand); border-color: var(--brand); }
+.theme-toggle:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.theme-toggle svg { width: 20px; height: 20px; display: block; }

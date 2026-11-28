@@ -1,11 +1,13 @@
 // Shell and router. Views are modules exposing render() and optionally mount().
 
+import { followSystem, refreshThemeToggle, themeToggleHtml, toggleTheme } from './theme.js';
 import { api, ApiError, staffSignedIn } from './api.js';
 import { esc, errorHtml, toast } from './ui.js';
 import { mountQr } from './qr.js';
 import * as pub from './public.js';
 import * as staff from './staff.js';
 
+followSystem();
 const ROUTES = {
   schedule: { title: 'Grand Entry times', tab: 'schedule', render: pub.renderSchedule, mount: pub.mountSchedule },
   register: { title: 'Register to dance', tab: 'pass', render: pub.renderRegister, mount: pub.mountRegister },
@@ -167,7 +169,14 @@ function renderChrome(boot, view) {
   document.title = view && view.title ? `${view.title} · ${name}` : name;
   topbar.innerHTML = `<div class="topbar-inner"><a class="brandname" href="#/schedule">${esc(name)}</a>${
     navigator.onLine ? '' : '<span class="offline">Offline</span>'
-  }</div>`;
+  }${themeToggleHtml()}</div>`;
+  const themeButton = topbar.querySelector('[data-action=theme]');
+  if (themeButton) {
+    themeButton.addEventListener('click', () => {
+      toggleTheme();
+      refreshThemeToggle(themeButton);
+    });
+  }
   tabbar.innerHTML = TABS.map(([key, label]) => `<a href="#/${key}"${view && view.tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
 }
 

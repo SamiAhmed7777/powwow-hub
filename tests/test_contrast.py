@@ -74,9 +74,14 @@ THEMES = ("light", "dark")
 def parse_tokens(css: str) -> dict:
     """Return {"light": {...}, "dark": {...}, "dark_keys": {...}} from the stylesheet."""
     light_block = re.search(r":root\s*\{(.*?)\n\}", css, re.S)
-    dark_block = re.search(r"@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{(.*?)\n\s*\}\s*\}", css, re.S)
+    # The dark scheme follows the reader's choice: the boot script sets data-theme on <html>
+    # before the first paint, so the dark tokens hang off that attribute rather than off a
+    # media query.
+    dark_block = re.search(r':root\[data-theme="dark"\]\s*\{(.*?)\n\}', css, re.S)
     if not light_block or not dark_block:
         raise AssertionError("could not find the :root and dark token blocks in app.css")
+    if "prefers-color-scheme" in css:
+        raise AssertionError("app.css still decides the scheme from the system, not the reader")
     light = {k: v.strip() for k, v in re.findall(r"--([a-z0-9-]+):\s*([^;]+);", light_block.group(1))}
     declared = {k: v.strip() for k, v in re.findall(r"--([a-z0-9-]+):\s*([^;]+);", dark_block.group(1))}
     dark = dict(light)
