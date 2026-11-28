@@ -4,13 +4,13 @@
    sit on (WCAG AA, 4.5:1) by tests/test_contrast.py, which reads this file. */
 
 :root {
-  --bg: #fdf3f1;
-  --surface: #fffcfc;
-  --surface-2: #f8e7e4;
-  --ink: #2b1412;
-  --ink-2: #6b4642;
-  --line: #edd2cd;
-  --brand: #9a2b1c;
+  --bg: #fbe8e6;
+  --surface: #fff7f6;
+  --surface-2: #f6d9d6;
+  --ink: #2a1010;
+  --ink-2: #6d3f3d;
+  --line: #edc8c4;
+  --brand: #a82319;
   --brand-ink: #ffffff;
   /* The accent is the brand red: links, the focus ring and the "next session" edge. It
      forwards to --brand instead of repeating a hex, so the two cannot drift apart. */
@@ -23,23 +23,23 @@
   --danger-bg: #fbe6e7;
   --info: #135f73;
   --info-bg: #e1f0f4;
-  --tab-ink: #6b4642;
-  --tab-bg: #fffcfc;
+  --tab-ink: #6d3f3d;
+  --tab-bg: #fff7f6;
   /* QR codes stay pure black on white in every theme so scanners read them. */
   --qr-paper: #ffffff;
-  --shadow: 0 1px 2px rgb(43 20 18 / 0.06), 0 4px 16px rgb(43 20 18 / 0.06);
+  --shadow: 0 1px 2px rgb(42 16 16 / 0.08), 0 4px 16px rgb(42 16 16 / 0.08);
   --radius: 14px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1c1213;
-    --surface: #271819;
-    --surface-2: #352223;
-    --ink: #f6e7e4;
-    --ink-2: #d0b0aa;
-    --line: #4b2f2c;
-    --brand: #f0836d;
+    --bg: #2a1013;
+    --surface: #381618;
+    --surface-2: #471d20;
+    --ink: #fbeeea;
+    --ink-2: #d8aaa6;
+    --line: #5c262a;
+    --brand: #ff6b57;
     --brand-ink: #2a0d08;
     /* --accent is not repeated here: it forwards to --brand, so it follows the dark red. */
     --ok: #7fd9a4;
@@ -50,8 +50,8 @@
     --danger-bg: #44201f;
     --info: #8fd3e3;
     --info-bg: #15313a;
-    --tab-ink: #d0b0aa;
-    --tab-bg: #271819;
+    --tab-ink: #d8aaa6;
+    --tab-bg: #381618;
     --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 4px 16px rgb(0 0 0 / 0.3);
   }
 }
