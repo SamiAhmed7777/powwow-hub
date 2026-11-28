@@ -263,6 +263,14 @@ class Secrets(unittest.TestCase):
         self.assertEqual(core.parse_qr("PWH1-V-AB234C"), {"kind": "vendor", "code": "AB234C"})
         self.assertEqual(core.parse_qr(" pwh1-v-ab234c\n"), {"kind": "vendor", "code": "AB234C"})
 
+    def test_drum_group_qr_roundtrip(self):
+        self.assertEqual(core.qr_payload("drum_group", "AB234C"), "PWH1-G-AB234C")
+        self.assertEqual(core.parse_qr("PWH1-G-AB234C"), {"kind": "drum_group", "code": "AB234C"})
+        self.assertEqual(core.parse_qr(" pwh1-g-ab234c\n"), {"kind": "drum_group", "code": "AB234C"})
+        self.assertEqual(core.parse_qr(core.qr_payload("drum_group", "246829")), {"kind": "drum_group", "code": "246829"})
+        # A group carries a code, never a contestant number.
+        self.assertIsNone(core.parse_qr("PWH1-G-12"))
+
     def test_qr_parse_accepts_all_digit_codes(self):
         # The code alphabet is the digits 2-9 and capital letters, so one code
         # in 4096 is all digits. It is still a code: the kind letter says so.

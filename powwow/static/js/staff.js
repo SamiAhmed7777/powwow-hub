@@ -4,11 +4,11 @@
 import { api, setStaffToken, store } from './api.js';
 import {
   esc, field, formValues, validTz, fmtDay, fmtDayShort, fmtTime, fmtStamp, fmtClock,
-  ordinal, statusChip, CAMP_STATUS, UNITS, VENDOR_STATUS, VENDOR_TYPES, AUDIT_LABEL, alertBox, errorHtml,
+  ordinal, statusChip, CAMP_STATUS, UNITS, VENDOR_STATUS, VENDOR_TYPES, DRUM_GROUP_STATUS, AUDIT_LABEL, alertBox, errorHtml,
   emptyBox, toast, busy, confirmAction, showFormError, clearFormError, bind, ledgerRows, debounce,
 } from './ui.js';
-import { createScanner, canScan, cameraMessage, dancerPayload, vendorPayload, parseQr } from './qr.js';
-import { categorySelect, vendorFields, vendorBody } from './public.js';
+import { createScanner, canScan, cameraMessage, dancerPayload, vendorPayload, drumGroupPayload, parseQr } from './qr.js';
+import { categorySelect, vendorFields, vendorBody, drumGroupFields, drumGroupBody } from './public.js';
 
 const NAV = [
   ['staffcheckin', 'Check-in'],
@@ -17,6 +17,7 @@ const NAV = [
   ['staffroyalty', 'Royalty'],
   ['staffcamps', 'Campsites'],
   ['staffvendors', 'Vendors'],
+  ['staffdrums', 'Drum groups'],
   ['staffschedule', 'Schedule'],
   ['staffcategories', 'Categories'],
   ['staffsettings', 'Settings'],
@@ -209,7 +210,11 @@ export function mountCheckin(root, p, ctx) {
     const text = String(raw || '').trim();
     const hit = parseQr(text);
     if (hit && hit.kind !== 'dancer') {
-      const [what, tools, page] = hit.kind === 'campsite' ? ['campsite', 'Campsites', 'staffcamps'] : ['vendor', 'Vendors', 'staffvendors'];
+      const [what, tools, page] = {
+        campsite: ['campsite', 'Campsites', 'staffcamps'],
+        vendor: ['vendor', 'Vendors', 'staffvendors'],
+        drum_group: ['drum group', 'Drum groups', 'staffdrums'],
+      }[hit.kind];
       result.innerHTML = alertBox('warn', `That code is a ${what} pass. ${tools} are checked in under <a href="#/${page}">${tools}</a>.`);
       input.value = '';
       focusInput();
@@ -261,7 +266,7 @@ export function mountCheckin(root, p, ctx) {
           (hit) => {
             panel.hidden = true;
             if (hit.kind === 'dancer') lookup(String(hit.number));
-            else toast(`That code is a ${hit.kind} pass, not a dancer pass.`);
+            else toast(`That code is a ${hit.kind.replace('_', ' ')} pass, not a dancer pass.`);
           },
           (err) => {
             panel.hidden = true;
@@ -621,8 +626,27 @@ export function mountDancer(root, id, ctx) {
 
 let placementDancers = [];
 
+// Drum groups earn in the same ledger as dancers, so they are listed beside
+// the contest standings rather than in a table of their own.
+function drumStandings(rows) {
+  if (!rows.length) return emptyBox('No drum groups registered yet. <a href="#/staffdrums">Register a drum group</a>.');
+  const ordered = rows.slice().sort((a, b) => b.points - a.points || a.name.localeCompare(b.name));
+  return `<div class="table-wrap"><table class="table">
+    <thead><tr><th scope="col">Drum group</th><th scope="col" class="num">Check-ins</th><th scope="col" class="num">Points</th></tr></thead>
+    <tbody>${ordered
+      .map(
+        (g) => `<tr><td><a href="#/staffdrum/${g.id}">${esc(g.name)}</a> <span class="muted small">${esc(g.code)}</span></td><td class="num">${g.checkins}</td><td class="num"><strong>${g.points}</strong></td></tr>`
+      )
+      .join('')}</tbody>
+  </table></div>`;
+}
+
 export async function renderPoints(p, ctx) {
-  const [boot, standings] = await Promise.all([ctx.bootstrap(), api('GET', '/standings')]);
+  const [boot, standings, drums] = await Promise.all([
+    ctx.bootstrap(),
+    api('GET', '/standings'),
+    api('GET', '/staff/drum-groups', undefined, { staff: true }),
+  ]);
   const tz = boot.event.tz;
   const first = boot.categories.find((c) => !c.archived);
   const sections = standings.categories.filter((s) => s.rows.length > 0);
@@ -648,7 +672,9 @@ export async function renderPoints(p, ctx) {
   </section>
   <h2>Standings</h2>
   ${sections.map((s, i) => `<details class="card"${i === 0 ? ' open' : ''}><summary><span>${esc(s.category.name)}</span><span class="muted small">${s.rows.length} dancer${s.rows.length === 1 ? '' : 's'}</span></summary><div class="table-wrap"><table class="table"><thead><tr><th scope="col">Rank</th><th scope="col">Dancer</th><th scope="col" class="num">Check-ins</th><th scope="col" class="num">Points</th></tr></thead><tbody>${s.rows.map((r) => `<tr><td>${r.rank ?? ''}</td><td><a href="#/staffdancer/${r.id}">#${r.number} ${esc(r.name)}</a></td><td class="num">${r.checkins}</td><td class="num"><strong>${r.points}</strong></td></tr>`).join('')}</tbody></table></div></details>`).join('') || emptyBox('No contest points recorded yet.')}
-  <p class="footnote">Open a dancer's record to reverse an entry.</p>`;
+  <h2>Drum groups</h2>
+  ${drumStandings(drums.drum_groups)}
+  <p class="footnote">Open a dancer's or a drum group's record to reverse an entry.</p>`;
 }
 
 export function mountPoints(root, p, ctx) {
@@ -1235,6 +1261,423 @@ export function mountVendor(root, id, ctx) {
         try {
           await busy(form.querySelector('[type=submit]'), () => api('PATCH', `/staff/vendors/${Number(id)}`, body, { staff: true }));
           toast('Vendor registration updated', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+}
+
+// ----------------------------------------------------------- drum groups ----
+
+let drumList = [];
+let drumTabTouched = false;
+// A drum group pass scanned with the phone camera narrows the list to that one
+// group until staff type in the search or pick a tab.
+let drumScan = null;
+
+// The tab in use, chosen as on the vendor list: the scanned group's, else the
+// remembered one, else the first that has groups.
+function drumTab() {
+  const target = drumScan ? drumList.find((g) => g.code === drumScan) : null;
+  if (target) return target.status;
+  const remembered = store.get('drumTab', 'registered');
+  if (drumTabTouched || drumList.some((g) => g.status === remembered)) return remembered;
+  const first = STATUS_TABS.find(([key]) => drumList.some((g) => g.status === key));
+  return first ? first[0] : remembered;
+}
+
+// The Grand Entry a check-in from the list is for: the desk's remembered
+// session, else the one the app would pick now.
+function drumSession(ctx) {
+  const boot = ctx.boot;
+  if (!boot.sessions.length) return null;
+  const stored = Number(store.get('session', 0));
+  return boot.sessions.find((s) => s.id === stored) || boot.sessions.find((s) => s.id === boot.active_session_id) || boot.sessions[0];
+}
+
+// What staff can do to a group in each state. Check-in stays available while a
+// group is on site: it sings at more than one Grand Entry.
+function drumActions(g) {
+  const attrs = `data-id="${g.id}" data-code="${esc(g.code)}" data-name="${esc(g.name)}"`;
+  if (g.status === 'registered') {
+    return `<button class="btn btn-sm btn-ok" data-action="drum-checkin" ${attrs}>Check in</button><button class="btn btn-sm" data-action="drum-cancel" ${attrs}>Cancel</button>`;
+  }
+  if (g.status === 'checked_in') {
+    return `<button class="btn btn-sm btn-ok" data-action="drum-checkin" ${attrs}>Check in</button><button class="btn btn-sm" data-action="drum-checkout" ${attrs}>Check out</button>`;
+  }
+  return `<button class="btn btn-sm" data-action="drum-reopen" ${attrs}>Reopen</button>`;
+}
+
+function drumRow(g, tz) {
+  const status = DRUM_GROUP_STATUS[g.status] || ['Registered', 'chip-info'];
+  return `<li>
+    <div class="row">
+      <div>
+        <a href="#/staffdrum/${g.id}"><strong class="mono">${esc(g.code)}</strong> ${esc(g.name)}</a> <span class="chip ${status[1]}">${status[0]}</span>
+        <div class="muted small">${g.group_size} ${g.group_size === 1 ? 'singer' : 'singers'} · ${g.drums} ${g.drums === 1 ? 'drum' : 'drums'} · <span class="pts">${g.points} pts</span></div>
+        <div class="muted small">${g.checkins} Grand Entr${g.checkins === 1 ? 'y' : 'ies'} · led by ${esc(g.contact_name)}</div>
+        ${g.drum ? `<div class="small">Drum <strong>${esc(g.drum)}</strong></div>` : ''}
+        ${g.notes ? `<div class="small">${esc(g.notes)}</div>` : ''}
+      </div>
+      <span class="col right">${drumActions(g)}</span>
+    </div>
+  </li>`;
+}
+
+function drumCounts() {
+  const counts = {};
+  for (const g of drumList) counts[g.status] = (counts[g.status] || 0) + 1;
+  return counts;
+}
+
+function paintDrumTabs(root) {
+  const counts = drumCounts();
+  for (const b of root.querySelectorAll('[data-action=drum-tab]')) {
+    const n = b.querySelector('span');
+    if (n) n.textContent = counts[b.dataset.tab] || 0;
+  }
+}
+
+function paintDrums(root, ctx) {
+  paintDrumTabs(root);
+  const tab = drumTab();
+  const q = (drumScan || store.get('drumQ', '') || '').toLowerCase();
+  const rows = drumList.filter((g) => g.status === tab && (!q || `${g.code} ${g.name} ${g.contact_name} ${g.drum || ''}`.toLowerCase().includes(q)));
+  const empty = drumScan && !drumList.some((g) => g.code === drumScan) ? `<li class="muted">No drum group has code ${esc(drumScan)}.</li>` : '<li class="muted">No drum groups here.</li>';
+  root.querySelector('[data-role=drum-list]').innerHTML = rows.length ? rows.map((g) => drumRow(g, ctx.tz())).join('') : empty;
+  for (const b of root.querySelectorAll('[data-action=drum-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+}
+
+async function drumAct(g, action, body) {
+  try {
+    const data = await api('POST', `/staff/drum-groups/${g.id}/${action}`, body || {}, { staff: true });
+    return data.drum_group;
+  } catch (err) {
+    toast(err.message, 'danger');
+    return null;
+  }
+}
+
+const DRUM_DONE = { checkout: 'checked out', cancel: 'cancelled', reopen: 'is waiting again' };
+
+// Click handlers shared by the list and the record page.
+function drumHandlers(find, after, ctx) {
+  return {
+    'drum-checkin': async (btn) => {
+      const g = find(btn);
+      if (!g) return;
+      const session = drumSession(ctx);
+      if (!session) return toast('Add a Grand Entry session first.', 'danger');
+      const drum = window.prompt(`Drum or arbor for ${g.code} (${g.name}). Leave blank if not assigned yet.`, g.drum || '');
+      if (drum === null) return;
+      try {
+        const data = await api('POST', `/staff/drum-groups/${g.id}/checkin`, { session_id: session.id, drum: drum.trim() }, { staff: true });
+        toast(`${g.code} checked in for ${session.label}${data.points_awarded ? ` · +${data.points_awarded} points` : ''}`, 'ok');
+        await after(Object.assign(g, data.drum_group));
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    },
+    'drum-checkout': async (btn) => {
+      const g = find(btn);
+      if (g && confirmAction(`Check ${g.code} (${g.name}) out?`)) {
+        const updated = await drumAct(g, 'checkout');
+        if (updated) {
+          toast(`${g.code} checked out`);
+          await after(Object.assign(g, updated));
+        }
+      }
+    },
+    'drum-cancel': async (btn) => {
+      const g = find(btn);
+      if (g && confirmAction(`Cancel the drum group registration for ${g.name} (${g.code})?`)) {
+        const updated = await drumAct(g, 'cancel');
+        if (updated) {
+          toast('Drum group registration cancelled');
+          await after(Object.assign(g, updated));
+        }
+      }
+    },
+    'drum-reopen': async (btn) => {
+      const g = find(btn);
+      if (g && confirmAction(`Reopen the registration for ${g.name} (${g.code})?`)) {
+        const updated = await drumAct(g, 'reopen');
+        if (updated) {
+          toast(`${g.code} ${DRUM_DONE.reopen}`, 'ok');
+          await after(Object.assign(g, updated));
+        }
+      }
+    },
+  };
+}
+
+export async function renderDrums(p, ctx) {
+  const boot = await ctx.bootstrap();
+  const data = await api('GET', '/staff/drum-groups', undefined, { staff: true });
+  drumList = data.drum_groups;
+  drumScan = null;
+  let notice = '';
+  if (ctx.scan) {
+    const hit = parseQr(ctx.scan);
+    if (hit && hit.kind === 'drum_group') drumScan = hit.code;
+    else if (hit) notice = alertBox('warn', `That code is a ${hit.kind.replace('_', ' ')} pass, not a drum group pass.`);
+    else drumScan = ctx.scan.slice(0, 64);
+  }
+  const q = drumScan || store.get('drumQ', '');
+  return `
+  ${staffNav('staffdrums')}
+  <h1>Drum groups</h1>
+  <form class="filters" data-form="drum-filter" role="search" autocomplete="off">
+    <input name="q" data-input="drum-filter" placeholder="Code, name, contact or drum" aria-label="Search drum groups" value="${esc(q)}">
+  </form>
+  ${notice}
+  <div class="tabs four" role="tablist" aria-label="Drum group status">${STATUS_TABS.map(([key, label]) => `<button type="button" role="tab" data-action="drum-tab" data-tab="${key}" aria-selected="${drumTab() === key}">${label} <span class="muted">${drumCounts()[key] || 0}</span></button>`).join('')}</div>
+  <ul class="list card" data-role="drum-list"></ul>
+  <button class="btn btn-block" data-action="drum-add" aria-expanded="false" aria-controls="drum-add-form">Register a drum group</button>
+  <form id="drum-add-form" class="card form" data-form="drum-add-form" hidden>
+    <h2>Register a drum group</h2>
+    ${drumGroupFields()}
+    <button class="btn btn-primary" type="submit">Register drum group</button>
+  </form>
+  <p class="footnote">Check-in asks for a drum or arbor; leave it blank to fill in later from the group's record. A group is checked in whole, once per Grand Entry, and earns the event's check-in points.</p>`;
+}
+
+export function mountDrums(root, p, ctx) {
+  paintDrums(root, ctx);
+  bind(root, ctx.signal, {
+    input: {
+      'drum-filter': (el) => {
+        drumScan = null;
+        store.set('drumQ', el.value.trim());
+        paintDrums(root, ctx);
+      },
+    },
+    click: {
+      'drum-tab': (btn) => {
+        drumScan = null;
+        drumTabTouched = true;
+        store.set('drumTab', btn.dataset.tab);
+        paintDrums(root, ctx);
+      },
+      'drum-add': (btn) => {
+        const form = root.querySelector('#drum-add-form');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+        btn.textContent = form.hidden ? 'Register a drum group' : 'Hide the registration form';
+        if (!form.hidden) form.querySelector('input[name=name]')?.focus();
+      },
+      ...drumHandlers(
+        (btn) => drumList.find((x) => x.id === Number(btn.dataset.id)),
+        async () => paintDrums(root, ctx),
+        ctx
+      ),
+    },
+    submit: {
+      'drum-add-form': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/drum-groups', drumGroupBody(v), { staff: true }));
+          toast(`Registered ${data.drum_group.code} ${data.drum_group.name}`, 'ok');
+          ctx.navigate('staffdrum', data.drum_group.id);
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+  });
+}
+
+// When a group was checked in and out, in the event's own time.
+function drumTrail(g, tz) {
+  const trail = [];
+  if (g.checked_in_at) trail.push(`Checked in ${fmtStamp(g.checked_in_at, tz)}`);
+  if (g.checked_out_at) trail.push(`Checked out ${fmtStamp(g.checked_out_at, tz)}`);
+  return trail.length ? `<p class="muted small">${trail.map(esc).join(' · ')}</p>` : '';
+}
+
+export async function renderDrum(id, ctx) {
+  const boot = await ctx.bootstrap();
+  const tz = boot.event.tz;
+  let data = null;
+  try {
+    data = await api('GET', `/staff/drum-groups/${Number(id)}`, undefined, { staff: true });
+  } catch (err) {
+    if (err.status !== 404) throw err;
+  }
+  if (!data) {
+    return `${staffNav('staffdrums')}<h1>Drum group record</h1>${emptyBox('No drum group has that record. <a href="#/staffdrums">Back to drum groups</a>')}`;
+  }
+  const g = data.drum_group;
+  const [label, cls] = DRUM_GROUP_STATUS[g.status] || ['Registered', 'chip-info'];
+  const cancelled = g.status === 'cancelled';
+  const session = drumSession(ctx) || boot.sessions[0];
+  const onSite = g.status === 'registered' || g.status === 'checked_in';
+  return `
+  ${staffNav('staffdrums')}
+  <p><a href="#/staffdrums">&larr; All drum groups</a></p>
+  <section class="card">
+    <div class="row">
+      <div><p class="eyebrow">Drum group code</p><div class="big-number mono">${esc(g.code)}</div><h1>${esc(g.name)}</h1>
+      <p><span class="chip ${cls}">${label}</span> <span class="chip">${g.points} pts</span> <span class="chip">${g.checkins.length} Grand Entr${g.checkins.length === 1 ? 'y' : 'ies'}</span></p>
+      <p class="muted">${g.group_size} ${g.group_size === 1 ? 'singer' : 'singers'} · ${g.drums} ${g.drums === 1 ? 'drum' : 'drums'} · led by ${esc(g.contact_name)}</p>
+      ${g.drum ? `<p>Drum <strong>${esc(g.drum)}</strong></p>` : ''}</div>
+      <div class="qr" data-qr="${drumGroupPayload(g.code)}" data-qr-size="140"></div>
+    </div>
+    ${drumTrail(g, tz)}
+    <div class="row actions">${drumActions(g)}</div>
+  </section>
+  ${
+    onSite
+      ? `<section class="card">
+          <h2>Check in for a Grand Entry</h2>
+          <form class="form" data-form="drum-checkin-form">
+            <div class="grid2">
+              ${field('Session', `<select name="session_id">${sessionOptions(boot.sessions, session ? session.id : null, tz)}</select>`)}
+              ${field('Drum or arbor (optional)', `<input name="drum" maxlength="24" value="${esc(g.drum || '')}" placeholder="e.g. Arbor 2, north drum">`)}
+            </div>
+            <button class="btn btn-primary" type="submit">Check in and award points</button>
+          </form>
+        </section>`
+      : ''
+  }
+  <details class="card" open>
+    <summary><span>Grand Entry check-ins</span><span class="muted small">${g.checkins.length}</span></summary>
+    ${
+      g.checkins.length
+        ? `<ul class="list">${g.checkins
+            .map(
+              (c) => `<li><div class="row"><div><strong>${esc(c.label)}</strong> <span class="muted">· ${esc(fmtDay(c.date + 'T12:00:00Z', tz))} ${esc(fmtClock(c.grand_entry))}</span><div class="muted small">Checked in ${esc(fmtStamp(c.checked_at, tz))}</div></div><button class="btn btn-sm" data-action="drum-undo" data-session="${c.session_id}">Undo</button></div></li>`
+            )
+            .join('')}</ul>`
+        : '<p class="muted">Not checked in for a Grand Entry yet.</p>'
+    }
+  </details>
+  <section class="card">
+    <h2>Record points</h2>
+    <form class="form" data-form="drum-points">
+      <div class="grid2">
+        ${field('Session', `<select name="session_id">${boot.sessions.map((s) => `<option value="${s.id}"${session && s.id === session.id ? ' selected' : ''}>${esc(s.label)} · ${esc(fmtDay(s.starts_at, tz))}</option>`).join('')}</select>`, 'Placements need the session they were sung in.')}
+        ${field('Placement', `<select name="place"><option value="">None</option>${placeOptions(boot.rules)}</select>`, 'Points come from the event rules.')}
+      </div>
+      <div class="grid2">
+        ${field('Or manual points', '<input name="points" type="number" step="1" min="-1000" max="1000" placeholder="e.g. 2 or -1">', 'Leave the placement empty to use this.')}
+        ${field('Note (optional)', '<input name="note" maxlength="120" placeholder="e.g. drum contest, judge correction">')}
+      </div>
+      <button class="btn btn-primary" type="submit">Record points</button>
+    </form>
+  </section>
+  <details class="card" open>
+    <summary><span>Points ledger</span><span class="muted small">${g.points} total</span></summary>
+    <ul class="list ledger">${ledgerRows(data.points, tz, { staff: true })}</ul>
+  </details>
+  <section class="card">
+    <h2>Registration details</h2>
+    <dl class="facts">
+      <div><dt>Contact person</dt><dd>${esc(g.contact_name)}</dd></div>
+      <div><dt>Phone</dt><dd>${esc(g.phone)}</dd></div>
+      <div><dt>Registered</dt><dd>${esc(fmtStamp(g.created_at, tz))}${g.created_by === 'staff' ? ' at the desk' : ' by the group'}</dd></div>
+      ${g.notes ? `<div><dt>Notes</dt><dd>${esc(g.notes)}</dd></div>` : ''}
+    </dl>
+    ${cancelled ? alertBox('info', 'Reopen this registration before editing it.') : ''}
+    <div class="row actions">
+      <button class="btn" data-action="edit" aria-expanded="false" aria-controls="drum-edit"${cancelled ? ' disabled' : ''}>Edit registration</button>
+    </div>
+    <form id="drum-edit" class="form" data-form="drum-edit" hidden>
+      ${drumGroupFields(g)}
+      ${field('Drum or arbor', `<input name="drum" maxlength="24" value="${esc(g.drum || '')}" placeholder="e.g. Arbor 2, north drum">`, 'Where the group sits. Staff only.')}
+      <div class="row actions"><button class="btn btn-primary" type="submit">Save changes</button><button class="btn btn-ghost" type="button" data-action="edit-close">Cancel</button></div>
+    </form>
+  </section>`;
+}
+
+export function mountDrum(root, id, ctx) {
+  const groupId = Number(id);
+  bind(root, ctx.signal, {
+    click: {
+      ...drumHandlers(
+        // The record page keeps nothing in memory: a button says which group it acts on.
+        (btn) => ({ id: Number(btn.dataset.id), code: btn.dataset.code, name: btn.dataset.name, drum: null }),
+        async () => ctx.refresh(),
+        ctx
+      ),
+      'drum-undo': async (btn) => {
+        if (!confirmAction('Undo this Grand Entry check-in? Any points it earned are reversed.')) return;
+        try {
+          await api('DELETE', `/staff/drum-groups/${groupId}/checkins/${btn.dataset.session}`, undefined, { staff: true });
+          toast('Check-in undone');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+      edit: (btn) => {
+        const form = root.querySelector('#drum-edit');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+      },
+      'edit-close': () => {
+        root.querySelector('#drum-edit').hidden = true;
+        root.querySelector('[data-action=edit]')?.setAttribute('aria-expanded', 'false');
+      },
+      reverse: async (btn) => {
+        if (!confirmAction('Reverse this points entry? An opposite entry is added; nothing is deleted.')) return;
+        try {
+          await busy(btn, () => api('DELETE', `/staff/points/${btn.dataset.id}`, undefined, { staff: true }));
+          toast('Points reversed');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+    },
+    submit: {
+      'drum-checkin-form': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () =>
+            api('POST', `/staff/drum-groups/${groupId}/checkin`, { session_id: Number(v.session_id), drum: v.drum }, { staff: true })
+          );
+          toast(`Checked in · +${data.points_awarded} points`, 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      'drum-points': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = { subject_type: 'drum_group', subject_id: groupId };
+        if (v.place) {
+          body.place = Number(v.place);
+          body.session_id = Number(v.session_id);
+        } else if (v.points) {
+          body.reason = 'manual';
+          body.points = Number(v.points);
+        } else {
+          return showFormError(form, { message: 'Choose a placement or enter manual points.' });
+        }
+        if (v.note) body.note = v.note;
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/points', body, { staff: true }));
+          toast(`Recorded ${data.entry.points > 0 ? '+' : ''}${data.entry.points} points`, 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      'drum-edit': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = drumGroupBody(v);
+        body.drum = v.drum;
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('PATCH', `/staff/drum-groups/${groupId}`, body, { staff: true }));
+          toast('Drum group registration updated', 'ok');
           ctx.refresh();
         } catch (err) {
           showFormError(form, err);

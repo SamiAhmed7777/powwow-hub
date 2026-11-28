@@ -100,6 +100,19 @@ class Base(unittest.TestCase):
         self.assertEqual(status, 201, data)
         return data["vendor"]
 
+    def drum_group(self, **over):
+        body = {
+            "name": "Eagle Creek Singers",
+            "contact_name": "Ada White",
+            "phone": "4065550177",
+            "group_size": 12,
+            "drums": 2,
+        }
+        body.update(over)
+        status, data, _ = self.call("POST", "/api/drum-groups", body)
+        self.assertEqual(status, 201, data)
+        return data["drum_group"]
+
     def checkin(self, dancer_id, session_id=1, force=None, token=None):
         body = {"dancer_id": dancer_id, "session_id": session_id}
         if force is not None:
@@ -862,6 +875,302 @@ class TestVendors(Base):
             )
         vendor = database.one("SELECT status, spaces, power FROM vendors WHERE code = 'CD567E'")
         self.assertEqual(tuple(vendor), ("registered", 1, 0))  # the new table takes a row, defaults and all
+        database.close()
+
+
+class TestDrumGroups(Base):
+    """A drum group is one registration: a code and QR pass like a vendor, a
+    check-in for the group as a whole, and points per Grand Entry like a dancer."""
+
+    GOOD = {
+        "name": "Eagle Creek Singers",
+        "contact_name": "Ada White",
+        "phone": "4065550177",
+        "group_size": 12,
+        "drums": 2,
+    }
+
+    def drum_id(self, code):
+        return self.app.db.one("SELECT id FROM drum_groups WHERE code = ?", (code,))["id"]
+
+    def test_registration_returns_a_code_and_a_pass(self):
+        self.ready()
+        group = self.drum_group(notes="Two hand drums and a big drum")
+        self.assertRegex(group["code"], r"^[A-Z2-9]{6}$")
+        self.assertEqual(group["status"], "registered")
+        self.assertEqual(
+            (group["name"], group["contact_name"], group["phone"], group["group_size"], group["drums"]),
+            ("Eagle Creek Singers", "Ada White", "4065550177", 12, 2),
+        )
+        self.assertEqual((group["notes"], group["drum"], group["points"]), ("Two hand drums and a big drum", "", 0))
+        self.assertEqual((group["created_by"], group["created_at"], group["checked_in_at"]), ("self", "2026-08-14T18:30:00Z", None))
+        self.assertNotIn("id", group)  # the public pass carries no database id
+        # The group's QR is a drum group pass the server reads back.
+        self.assertEqual(core.parse_qr(core.qr_payload("drum_group", group["code"])), {"kind": "drum_group", "code": group["code"]})
+        row = self.ok("GET", "/api/staff/audit", token=self.token)["audit"][0]
+        self.assertEqual((row["actor"], row["action"], row["detail"]), ("self", "drum_group.create", group["code"]))
+
+    def test_registration_validation(self):
+        self.ready()
+        for missing in ("name", "contact_name", "phone"):
+            self.err(400, "missing", "POST", "/api/drum-groups", {k: v for k, v in self.GOOD.items() if k != missing}, missing)
+        self.err(400, "invalid", "POST", "/api/drum-groups", dict(self.GOOD, phone="12345"))
+        self.err(400, "out_of_range", "POST", "/api/drum-groups", dict(self.GOOD, group_size=0))
+        self.err(400, "out_of_range", "POST", "/api/drum-groups", dict(self.GOOD, group_size=41))
+        self.err(400, "out_of_range", "POST", "/api/drum-groups", dict(self.GOOD, drums=0))
+        self.err(400, "out_of_range", "POST", "/api/drum-groups", dict(self.GOOD, drums=11))
+        self.err(400, "invalid", "POST", "/api/drum-groups", dict(self.GOOD, group_size="twelve"))
+        self.err(400, "too_long", "POST", "/api/drum-groups", dict(self.GOOD, name="x" * 61))
+        self.err(400, "too_long", "POST", "/api/drum-groups", dict(self.GOOD, notes="x" * 301))
+        # The defaults are what a group with no counts still gets.
+        group = self.ok("POST", "/api/drum-groups", {"name": "Bare Minimum", "contact_name": "Dee Ray", "phone": "4065550111"})["drum_group"]
+        self.assertEqual((group["group_size"], group["drums"]), (1, 1))
+
+    def test_lookup_by_code_and_its_own_throttle(self):
+        self.ready()
+        group = self.drum_group()
+        for _ in range(300):
+            self.err(404, "not_found", "GET", "/api/drum-groups/ZZZZZZ")
+        data, resp = self.err(429, "rate_limited", "GET", "/api/drum-groups/ZZZZZZ")
+        self.assertEqual(resp.headers["Retry-After"], str(data["error"]["retry_after"]))
+        # Vendors keep their own allowance, and another address is unaffected.
+        self.err(404, "not_found", "GET", "/api/vendors/ZZZZZZ")
+        other = "198.51.100.4"
+        self.assertEqual(self.ok("GET", "/api/drum-groups/" + group["code"], peer=other)["drum_group"], group)
+        self.err(404, "not_found", "GET", "/api/drum-groups/../etc", peer=other)
+        self.err(404, "not_found", "GET", "/api/drum-groups/ZZZZZZ", peer=other)
+
+    def test_self_service_update_and_cancel(self):
+        self.ready()
+        group = self.drum_group()
+        path = "/api/drum-groups/" + group["code"]
+        data = self.ok("PATCH", path, {"group_size": 9, "drums": 3, "notes": "Arriving Saturday"})
+        self.assertEqual((data["drum_group"]["group_size"], data["drum_group"]["drums"]), (9, 3))
+        self.assertEqual(data["drum_group"]["notes"], "Arriving Saturday")
+        self.assertEqual(data["drum_group"]["name"], "Eagle Creek Singers")  # untouched fields stay
+        self.assertEqual(data["drum_group"]["code"], group["code"])
+        self.err(400, "invalid", "PATCH", path, {"group_size": "nine"})
+        self.ok("POST", "/api/staff/drum-groups/{}/checkin".format(self.drum_id(group["code"])), {"session_id": 1}, token=self.token)
+        self.err(409, "bad_state", "PATCH", path, {"group_size": 9})
+        self.err(409, "bad_state", "POST", path + "/cancel")
+        other = self.drum_group(name="Birch Bark Singers")
+        self.assertEqual(self.ok("POST", "/api/drum-groups/{}/cancel".format(other["code"])), {"ok": True})
+        self.assertEqual(self.ok("GET", "/api/drum-groups/" + other["code"])["drum_group"]["status"], "cancelled")
+        self.err(409, "bad_state", "POST", "/api/drum-groups/{}/cancel".format(other["code"]))
+        actions = [r["action"] for r in self.ok("GET", "/api/staff/audit", token=self.token)["audit"]]
+        for action in ("drum_group.cancel", "drum_group.update", "drum_group.create"):
+            self.assertIn(action, actions, action)
+
+    def test_staff_list_needs_sign_in_and_filters(self):
+        self.ready()
+        a = self.drum_group(name="Ann Singers")
+        b = self.drum_group(name="Bob Singers")
+        self.err(401, "unauthorized", "GET", "/api/staff/drum-groups")
+        self.ok("POST", "/api/staff/drum-groups/{}/checkin".format(self.drum_id(b["code"])), {"session_id": 1}, token=self.token)
+        everything = self.ok("GET", "/api/staff/drum-groups", token=self.token)["drum_groups"]
+        self.assertEqual([g["code"] for g in everything], [a["code"], b["code"]])  # waiting first
+        self.assertEqual([g["points"] for g in everything], [0, 5])
+        self.assertEqual([g["checkins"] for g in everything], [0, 1])
+        self.assertEqual([g["id"] for g in everything], [self.drum_id(a["code"]), self.drum_id(b["code"])])
+        checked_in = self.ok("GET", "/api/staff/drum-groups?status=checked_in", token=self.token)["drum_groups"]
+        self.assertEqual([g["code"] for g in checked_in], [b["code"]])
+        self.assertEqual(self.ok("GET", "/api/staff/drum-groups?status=cancelled", token=self.token)["drum_groups"], [])
+        self.assertEqual([g["code"] for g in self.ok("GET", "/api/staff/drum-groups?q=bob", token=self.token)["drum_groups"]], [b["code"]])
+        self.assertEqual([g["code"] for g in self.ok("GET", "/api/staff/drum-groups?q=" + a["code"], token=self.token)["drum_groups"]], [a["code"]])
+        self.assertEqual(self.ok("GET", "/api/staff/drum-groups?q=zzz", token=self.token)["drum_groups"], [])
+        self.err(400, "invalid", "GET", "/api/staff/drum-groups?status=lost", token=self.token)
+        self.err(401, "unauthorized", "GET", "/api/staff/drum-groups/1")
+
+    def test_staff_walk_up_registration_and_edit(self):
+        self.ready()
+        made = self.ok("POST", "/api/staff/drum-groups", dict(self.GOOD, name="Walk-up Singers"), token=self.token)["drum_group"]
+        self.assertRegex(made["code"], r"^[A-Z2-9]{6}$")
+        self.assertEqual((made["status"], made["created_by"]), ("registered", "staff"))
+        self.assertIsInstance(made["id"], int)  # the desk goes straight to the record
+        base = "/api/staff/drum-groups/{}".format(made["id"])
+        found = self.ok("GET", base, token=self.token)["drum_group"]
+        self.assertEqual((found["code"], found["name"]), (made["code"], made["name"]))
+        self.assertEqual(found["checkins"], [])
+        data = self.ok("PATCH", base, {"drum": "Arbor 2", "group_size": 8}, token=self.token)["drum_group"]
+        self.assertEqual((data["drum"], data["group_size"]), ("Arbor 2", 8))
+        row = self.ok("GET", "/api/staff/audit", token=self.token)["audit"][0]
+        self.assertEqual((row["action"], row["detail"]), ("drum_group.update", made["code"] + " drum,group_size"))
+        self.err(400, "invalid", "PATCH", base, {}, token=self.token)
+        self.err(404, "not_found", "PATCH", "/api/staff/drum-groups/999", {"drum": "A1"}, token=self.token)
+        self.err(401, "unauthorized", "PATCH", base, {"drum": "A2"})
+        self.err(401, "unauthorized", "POST", "/api/staff/drum-groups", self.GOOD)
+
+    def test_staff_transitions_and_checkin_points(self):
+        self.ready()
+        group = self.drum_group()
+        base = "/api/staff/drum-groups/{}".format(self.drum_id(group["code"]))
+        self.err(409, "bad_state", "POST", base + "/checkout", token=self.token)
+        data = self.ok("POST", base + "/checkin", {"session_id": 1, "drum": "Arbor 2"}, token=self.token)
+        self.assertEqual(data["points_awarded"], 5)
+        self.assertEqual(
+            (data["drum_group"]["status"], data["drum_group"]["drum"], data["drum_group"]["checked_in_at"]),
+            ("checked_in", "Arbor 2", "2026-08-14T18:30:00Z"),
+        )
+        self.assertEqual(data["checkin"]["session"]["label"], "Afternoon Session")
+        self.assertEqual(data["drum_group"]["checkins"][0]["session_id"], 1)
+        self.err(409, "already_checked_in", "POST", base + "/checkin", {"session_id": 1}, token=self.token)
+        # Another Grand Entry is a separate check-in and separate points.
+        second = self.ok("POST", base + "/checkin", {"session_id": 2}, token=self.token)
+        self.assertEqual((second["points_awarded"], second["drum_group"]["points"]), (5, 10))
+        ledger = self.ok("GET", "/api/staff/points?subject_type=drum_group&subject_id={}".format(self.drum_id(group["code"])), token=self.token)["entries"]
+        self.assertEqual([(e["reason"], e["points"], e["session"]["label"]) for e in ledger], [("checkin", 5, "Evening Session"), ("checkin", 5, "Afternoon Session")])
+        self.err(404, "not_found", "POST", base + "/checkin", {"session_id": 999}, token=self.token)
+        self.err(404, "not_found", "POST", "/api/staff/drum-groups/999/checkin", {"session_id": 1}, token=self.token)
+        self.err(401, "unauthorized", "POST", base + "/checkin", {"session_id": 1})
+        data = self.ok("POST", base + "/checkout", token=self.token)["drum_group"]
+        self.assertEqual((data["status"], data["checked_out_at"]), ("departed", "2026-08-14T18:30:00Z"))
+        self.err(409, "bad_state", "POST", base + "/cancel", token=self.token)  # departed is not cancelled
+        data = self.ok("POST", base + "/reopen", token=self.token)["drum_group"]
+        self.assertEqual((data["status"], data["checked_in_at"], data["checked_out_at"]), ("registered", None, None))
+        self.assertEqual(self.ok("POST", base + "/cancel", token=self.token)["drum_group"]["status"], "cancelled")
+        self.err(409, "bad_state", "POST", base + "/checkin", {"session_id": 3}, token=self.token)
+        self.err(404, "not_found", "POST", "/api/staff/drum-groups/999/checkout", token=self.token)
+        actions = [r["action"] for r in self.ok("GET", "/api/staff/audit", token=self.token)["audit"]]
+        for action in ("drum_group.cancel", "drum_group.reopen", "drum_group.checkout", "drum_group.checkin"):
+            self.assertIn(action, actions, action)
+
+    def test_checkin_is_an_arrival_not_a_grand_entry_window(self):
+        # A group arrives for the day: the Grand Entry window does not close the desk.
+        self.ready()
+        group = self.drum_group()
+        self.clock.set(2026, 8, 14, 9, 0)  # hours before the first Grand Entry
+        data = self.ok("POST", "/api/staff/drum-groups/{}/checkin".format(self.drum_id(group["code"])), {"session_id": 1}, token=self.token)
+        self.assertEqual((data["drum_group"]["status"], data["points_awarded"]), ("checked_in", 5))
+
+    def test_undo_reverses_points_and_returns_the_group_to_waiting(self):
+        self.ready()
+        group = self.drum_group()
+        gid = self.drum_id(group["code"])
+        base = "/api/staff/drum-groups/{}".format(gid)
+        self.ok("POST", base + "/checkin", {"session_id": 1}, token=self.token)
+        self.ok("POST", base + "/checkin", {"session_id": 2}, token=self.token)
+        self.assertEqual(self.ok("DELETE", base + "/checkins/2", token=self.token), {"ok": True, "points_reversed": -5})
+        detail = self.ok("GET", base, token=self.token)
+        self.assertEqual((detail["drum_group"]["points"], detail["drum_group"]["status"]), (5, "checked_in"))
+        self.assertEqual([c["session_id"] for c in detail["drum_group"]["checkins"]], [1])
+        self.ok("DELETE", base + "/checkins/1", token=self.token)
+        detail = self.ok("GET", base, token=self.token)
+        self.assertEqual((detail["drum_group"]["points"], detail["drum_group"]["status"]), (0, "registered"))
+        self.assertEqual(detail["drum_group"]["checkins"], [])
+        self.assertIsNone(detail["drum_group"]["checked_in_at"])
+        self.assertEqual([e["points"] for e in detail["points"]], [-5, -5, 5, 5])  # append-only, reversals on top
+        self.err(404, "not_found", "DELETE", base + "/checkins/1", token=self.token)
+
+    def test_drum_group_earns_place_and_manual_points(self):
+        self.ready()
+        group = self.drum_group()
+        gid = self.drum_id(group["code"])
+        self.ok("POST", "/api/staff/points", {"subject_type": "drum_group", "subject_id": gid, "place": 1, "session_id": 1}, token=self.token)
+        entry = self.ok(
+            "POST", "/api/staff/points",
+            {"subject_type": "drum_group", "subject_id": gid, "reason": "manual", "points": -2, "note": "judge correction"},
+            token=self.token,
+        )["entry"]
+        self.assertEqual(entry["points"], -2)
+        self.assertEqual(self.ok("GET", "/api/drum-groups/" + group["code"])["drum_group"]["points"], 3)
+        self.err(400, "invalid", "POST", "/api/staff/points", {"subject_type": "drum_group", "subject_id": gid, "reason": "checkin", "points": 5}, token=self.token)
+        self.err(404, "not_found", "POST", "/api/staff/points", {"subject_type": "drum_group", "subject_id": 999, "reason": "manual", "points": 1}, token=self.token)
+        self.ok("POST", "/api/drum-groups/{}/cancel".format(group["code"]))
+        self.err(409, "bad_state", "POST", "/api/staff/points", {"subject_type": "drum_group", "subject_id": gid, "reason": "manual", "points": 1}, token=self.token)
+
+    def test_summary_counts_drum_groups(self):
+        self.ready()
+        empty = {"registered": 0, "checked_in": 0, "departed": 0, "cancelled": 0}
+        self.assertEqual(self.ok("GET", "/api/staff/summary", token=self.token)["drum_groups"], empty)
+        a, b, c, d = (self.drum_group(name=n) for n in "ABCD")
+        self.ok("POST", "/api/staff/drum-groups/{}/checkin".format(self.drum_id(b["code"])), {"session_id": 1}, token=self.token)
+        c_base = "/api/staff/drum-groups/{}".format(self.drum_id(c["code"]))
+        self.ok("POST", c_base + "/checkin", {"session_id": 1}, token=self.token)
+        self.ok("POST", c_base + "/checkout", token=self.token)
+        self.ok("POST", "/api/drum-groups/{}/cancel".format(d["code"]))
+        self.assertEqual(
+            self.ok("GET", "/api/staff/summary", token=self.token)["drum_groups"],
+            {"registered": 1, "checked_in": 1, "departed": 1, "cancelled": 1},
+        )
+        self.assertEqual(a["status"], "registered")
+
+    def test_a_zero_point_checkin_still_protects_its_session(self):
+        # The session cannot be deleted out from under a check-in row; it is archived.
+        self.ready()
+        self.ok("PATCH", "/api/staff/event", {"rules": dict(core.DEFAULT_RULES, checkin=0)}, token=self.token)
+        group = self.drum_group()
+        data = self.ok("POST", "/api/staff/drum-groups/{}/checkin".format(self.drum_id(group["code"])), {"session_id": 6}, token=self.token)
+        self.assertEqual(data["points_awarded"], 0)
+        self.assertEqual(self.ok("DELETE", "/api/staff/sessions/6", token=self.token), {"archived": True})
+
+    def test_a_taken_code_is_skipped(self):
+        self.ready()
+        self.drum_group()
+        taken = self.app.db.one("SELECT code FROM drum_groups")["code"]
+        with mock.patch.object(core, "random_code", side_effect=[taken, taken, "XYZ234"]):
+            second = self.drum_group(name="Second Singers")
+        self.assertEqual(second["code"], "XYZ234")
+
+    def test_registration_shares_the_anonymous_write_limit(self):
+        self.ready()
+        body = dict(self.GOOD, contact_name="Dee Ray")
+        for _ in range(60):
+            self.ok("POST", "/api/drum-groups", body)
+        self.err(429, "rate_limited", "POST", "/api/drum-groups", body)
+        self.assertEqual(self.app.db.one("SELECT COUNT(*) AS n FROM drum_groups")["n"], 60)
+
+    def test_needs_a_set_up_event(self):
+        self.err(409, "not_setup", "POST", "/api/drum-groups", self.GOOD)
+        self.err(409, "not_setup", "GET", "/api/drum-groups/AB234C")
+
+    def test_existing_database_gains_drum_groups_and_a_wider_ledger(self):
+        # A database written before drum groups existed: the schema without the
+        # two tables, the old ledger rule, one dancer checked in. Opening it
+        # must add the tables, widen the ledger and change no row.
+        start = db.SCHEMA.index("CREATE TABLE IF NOT EXISTS drum_groups")
+        end = db.SCHEMA.index("CREATE TABLE IF NOT EXISTS audit")
+        old = (db.SCHEMA[:start] + db.SCHEMA[end:]).replace("'dancer', 'royalty', 'drum_group'", "'dancer', 'royalty'")
+        path = str(pathlib.Path(self._tmp.name) / "old-drums.sqlite3")
+        conn = sqlite3.connect(path)
+        conn.executescript(old)
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute("INSERT INTO sessions (label, date, grand_entry, notes, created_at) VALUES ('Afternoon', '2026-08-14', '13:00', '', '2026-08-01T12:00:00Z')")
+        conn.execute("INSERT INTO categories (division, age_group, style, name) VALUES ('Mens', 'Adult', 'Grass', 'Adult Mens Grass')")
+        conn.execute("INSERT INTO dancers (number, first_name, last_name, category_id, token, created_at, updated_at) VALUES (1, 'May', 'Little Owl', 1, 'tok', '2026-08-01T12:00:00Z', '2026-08-01T12:00:00Z')")
+        conn.execute("INSERT INTO ledger (subject_type, subject_id, session_id, points, reason, note, created_at) VALUES ('dancer', 1, 1, 5, 'checkin', 'Checked in', '2026-08-01T12:00:00Z')")
+        conn.execute("INSERT INTO checkins (dancer_id, session_id, checked_at, ledger_id) VALUES (1, 1, '2026-08-01T12:00:00Z', 1)")
+        conn.commit()
+        conn.close()
+        database = db.Database(path)
+        tables = [r[0] for r in database.all("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        self.assertIn("drum_groups", tables)
+        self.assertIn("drum_checkins", tables)
+        self.assertEqual(database.one("PRAGMA user_version")[0], 1)
+        self.assertEqual(tuple(database.one("SELECT id, subject_type, points, note FROM ledger")), (1, "dancer", 5, "Checked in"))
+        self.assertEqual(database.one("SELECT ledger_id FROM checkins")[0], 1)  # the old link still holds
+        self.assertEqual(database.all("PRAGMA foreign_key_check"), [])
+        columns = [r["name"] for r in database.all("PRAGMA table_info(drum_groups)")]
+        self.assertEqual(columns[:6], ["id", "code", "name", "contact_name", "phone", "group_size"])
+        self.assertEqual(columns[-2:], ["checked_in_at", "checked_out_at"])
+        with database.write() as c:
+            c.execute(
+                "INSERT INTO drum_groups (code, name, contact_name, phone, created_at, updated_at)"
+                " VALUES ('CD567E', 'Eagle Creek Singers', 'Ada White', '4065550177',"
+                " '2026-08-01T12:00:00Z', '2026-08-01T12:00:00Z')"
+            )
+            c.execute(
+                "INSERT INTO ledger (subject_type, subject_id, session_id, points, reason, note, created_at, created_by)"
+                " VALUES ('drum_group', 1, 1, 5, 'checkin', 'Checked in', '2026-08-01T12:00:00Z', 'staff')"
+            )
+        self.assertEqual(tuple(database.one("SELECT status, group_size, drums, drum FROM drum_groups")), ("registered", 1, 1, ""))
+        self.assertEqual(database.one("SELECT COUNT(*) AS n FROM ledger")["n"], 2)
+        # The widened rule is still a rule: an unknown subject is refused.
+        with self.assertRaises(sqlite3.IntegrityError):
+            with database.write() as c:
+                c.execute(
+                    "INSERT INTO ledger (subject_type, subject_id, points, reason, created_at)"
+                    " VALUES ('vendor', 1, 1, 'manual', '2026-08-01T12:00:00Z')"
+                )
         database.close()
 
 

@@ -9,7 +9,27 @@ from typing import Iterator
 
 SCHEMA_VERSION = 1
 
-SCHEMA = """
+# The points ledger, in one place: SCHEMA creates it and _migrate_ledger()
+# rebuilds it on a database written before drum groups existed (SQLite cannot
+# change a CHECK constraint in place). subject_type is the only rule that ever
+# widens, so the rest of the table is copied to the rebuilt one unchanged.
+LEDGER_DDL = """
+CREATE TABLE IF NOT EXISTS ledger (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_type TEXT NOT NULL CHECK (subject_type IN ('dancer', 'royalty', 'drum_group')),
+    subject_id  INTEGER NOT NULL,
+    session_id  INTEGER REFERENCES sessions(id),
+    points      INTEGER NOT NULL,
+    reason      TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    reverses_id INTEGER REFERENCES ledger(id),
+    created_at  TEXT NOT NULL,
+    created_by  TEXT NOT NULL DEFAULT 'staff'
+);
+"""
+
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -76,19 +96,9 @@ CREATE TABLE IF NOT EXISTS checkins (
     ledger_id  INTEGER REFERENCES ledger(id),
     UNIQUE (dancer_id, session_id)
 );
-
-CREATE TABLE IF NOT EXISTS ledger (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    subject_type TEXT NOT NULL CHECK (subject_type IN ('dancer', 'royalty')),
-    subject_id  INTEGER NOT NULL,
-    session_id  INTEGER REFERENCES sessions(id),
-    points      INTEGER NOT NULL,
-    reason      TEXT NOT NULL,
-    note        TEXT NOT NULL DEFAULT '',
-    reverses_id INTEGER REFERENCES ledger(id),
-    created_at  TEXT NOT NULL,
-    created_by  TEXT NOT NULL DEFAULT 'staff'
-);
+"""
+    + LEDGER_DDL
+    + """
 CREATE INDEX IF NOT EXISTS ledger_subject ON ledger (subject_type, subject_id);
 CREATE INDEX IF NOT EXISTS ledger_session ON ledger (session_id);
 
@@ -150,6 +160,39 @@ CREATE TABLE IF NOT EXISTS vendors (
     checked_out_at  TEXT
 );
 
+CREATE TABLE IF NOT EXISTS drum_groups (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    code           TEXT NOT NULL UNIQUE,
+    name           TEXT NOT NULL,
+    contact_name   TEXT NOT NULL,
+    phone          TEXT NOT NULL,
+    group_size     INTEGER NOT NULL DEFAULT 1 CHECK (group_size BETWEEN 1 AND 40),
+    drums          INTEGER NOT NULL DEFAULT 1 CHECK (drums BETWEEN 1 AND 10),
+    notes          TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'registered'
+                   CHECK (status IN ('registered', 'checked_in', 'departed', 'cancelled')),
+    drum           TEXT NOT NULL DEFAULT '',
+    created_by     TEXT NOT NULL DEFAULT 'self'
+                   CHECK (created_by IN ('self', 'staff')),
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    checked_in_at  TEXT,
+    checked_out_at TEXT
+);
+
+-- One row per drum group per Grand Entry: the group is checked in whole, so
+-- there is no member column here. Member-level points, if they are ever
+-- wanted, add rows beside this one and leave a group's own total untouched.
+CREATE TABLE IF NOT EXISTS drum_checkins (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    drum_group_id INTEGER NOT NULL REFERENCES drum_groups(id),
+    session_id    INTEGER NOT NULL REFERENCES sessions(id),
+    checked_at    TEXT NOT NULL,
+    ledger_id     INTEGER REFERENCES ledger(id),
+    UNIQUE (drum_group_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS drum_checkins_session ON drum_checkins (session_id);
+
 CREATE TABLE IF NOT EXISTS audit (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     at     TEXT NOT NULL,
@@ -158,6 +201,7 @@ CREATE TABLE IF NOT EXISTS audit (
     detail TEXT NOT NULL DEFAULT ''
 );
 """
+)
 
 
 class Database:
@@ -217,7 +261,50 @@ class Database:
             )
         with self.write_lock:
             conn.executescript(SCHEMA)
+            self._migrate_ledger(conn)
             conn.execute("PRAGMA user_version = {}".format(SCHEMA_VERSION))
+
+    def _migrate_ledger(self, conn: sqlite3.Connection) -> None:
+        """Widen ledger.subject_type for drum groups on an older database.
+
+        A table added after a database exists is created by the IF NOT EXISTS
+        part of SCHEMA, as vendors were. A CHECK constraint cannot be changed
+        that way, so this follows SQLite's own table-rebuild procedure: the
+        rows are copied into a table with the wider rule, the old table is
+        dropped and the new one takes its name. Ids and values are unchanged,
+        and the indexes are put back with the table.
+        """
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger'"
+        ).fetchone()
+        if row is None or "drum_group" in (row["sql"] or ""):
+            return
+        columns = (
+            "id, subject_type, subject_id, session_id, points, reason, note, "
+            "reverses_id, created_at, created_by"
+        )
+        rebuilt = LEDGER_DDL.replace(
+            "CREATE TABLE IF NOT EXISTS ledger", "CREATE TABLE ledger_rebuilt", 1
+        )
+        # A parent table cannot be dropped while foreign keys are enforced, and
+        # the pragma cannot change inside a transaction: turn it off first.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(rebuilt)
+            conn.execute(
+                "INSERT INTO ledger_rebuilt ({}) SELECT {} FROM ledger".format(columns, columns)
+            )
+            conn.execute("DROP TABLE ledger")
+            conn.execute("ALTER TABLE ledger_rebuilt RENAME TO ledger")
+            conn.execute("CREATE INDEX IF NOT EXISTS ledger_subject ON ledger (subject_type, subject_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS ledger_session ON ledger (session_id)")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
 
     # -- tiny helpers ------------------------------------------------------- #
 

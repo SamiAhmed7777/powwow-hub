@@ -1,8 +1,8 @@
 // QR codes: render a pass code and read one with the camera.
 //
 // A pass code carries only a public identifier (contestant number, campsite
-// code or vendor code). It never contains a secret: showing it proves nothing
-// by itself.
+// code, vendor code or drum group code). It never contains a secret: showing
+// it proves nothing by itself.
 
 import { qrcode } from '../vendor/qrcode.mjs';
 
@@ -11,16 +11,17 @@ const NS = 'http://www.w3.org/2000/svg';
 // ASCII, with spaces, tabs and line breaks forgiven at the two ends.
 const EDGES = /^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g;
 const ASCII = /^[\x00-\x7f]*$/;
-const PAYLOAD = /^(?:PWH|PWH1)-(D|C|V)-([1-9][0-9]{0,5}|[A-Z2-9]{6})$/i;
+const PAYLOAD = /^(?:PWH|PWH1)-(D|C|V|G)-([1-9][0-9]{0,5}|[A-Z2-9]{6})$/i;
 const NUMBER = /^[0-9]+$/;
 const CODE = /^[A-Z2-9]{6}$/;
 // A phone's camera app opens a scanned code as a link: <origin>/#/staffcheckin?s=<payload>
-const LINKED = /^[a-z][a-z0-9+.-]*:\/\/[^\s#]*#\/(?:staffcheckin|staffcamps|staffvendors)\?s=([A-Za-z0-9-]{1,40})$/i;
-const KIND = { D: 'dancer', C: 'campsite', V: 'vendor' };
+const LINKED = /^[a-z][a-z0-9+.-]*:\/\/[^\s#]*#\/(?:staffcheckin|staffcamps|staffvendors|staffdrums)\?s=([A-Za-z0-9-]{1,40})$/i;
+const KIND = { D: 'dancer', C: 'campsite', V: 'vendor', G: 'drum_group' };
 
 const rawDancer = (number) => `PWH1-D-${number}`;
 const rawCampsite = (code) => `PWH1-C-${code}`;
 const rawVendor = (code) => `PWH1-V-${code}`;
+const rawDrumGroup = (code) => `PWH1-G-${code}`;
 
 // What goes inside a pass's QR code: a link when the app is served over the
 // web (the camera opens the matching staff page), the bare code otherwise.
@@ -32,6 +33,7 @@ function passCode(raw, page) {
 export const dancerPayload = (number) => passCode(rawDancer(number), 'staffcheckin');
 export const campsitePayload = (code) => passCode(rawCampsite(code), 'staffcamps');
 export const vendorPayload = (code) => passCode(rawVendor(code), 'staffvendors');
+export const drumGroupPayload = (code) => passCode(rawDrumGroup(code), 'staffdrums');
 
 // The payload part mirrors core.parse_qr on the server; unwrapping the link
 // form is client-only. Returns null for anything that is not a pass code.

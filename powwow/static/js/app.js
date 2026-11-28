@@ -15,6 +15,7 @@ const ROUTES = {
   standings: { title: 'Points and standings', tab: 'standings', render: pub.renderStandings },
   camp: { title: 'Campsite', tab: 'camp', render: pub.renderCamp, mount: pub.mountCamp },
   vendors: { title: 'Vendors', tab: 'vendors', render: pub.renderVendors, mount: pub.mountVendors },
+  drums: { title: 'Drum groups', tab: 'drums', render: pub.renderDrums, mount: pub.mountDrums },
   stafflogin: { title: 'Staff sign-in', tab: 'staffcheckin', render: staff.renderLogin, mount: staff.mountLogin },
   staffcheckin: { title: 'Check-in desk', tab: 'staffcheckin', staff: true, render: staff.renderCheckin, mount: staff.mountCheckin },
   staffroster: { title: 'Dancers', tab: 'staffcheckin', staff: true, render: staff.renderRoster, mount: staff.mountRoster },
@@ -24,6 +25,8 @@ const ROUTES = {
   staffcamps: { title: 'Campsites', tab: 'staffcheckin', staff: true, render: staff.renderCamps, mount: staff.mountCamps },
   staffvendors: { title: 'Vendors', tab: 'staffcheckin', staff: true, render: staff.renderVendors, mount: staff.mountVendors },
   staffvendor: { title: 'Vendor record', tab: 'staffcheckin', staff: true, render: staff.renderVendor, mount: staff.mountVendor },
+  staffdrums: { title: 'Drum groups', tab: 'staffcheckin', staff: true, render: staff.renderDrums, mount: staff.mountDrums },
+  staffdrum: { title: 'Drum group record', tab: 'staffcheckin', staff: true, render: staff.renderDrum, mount: staff.mountDrum },
   staffschedule: { title: 'Schedule', tab: 'staffcheckin', staff: true, render: staff.renderScheduleAdmin, mount: staff.mountScheduleAdmin },
   staffcategories: { title: 'Categories', tab: 'staffcheckin', staff: true, render: staff.renderCategories, mount: staff.mountCategories },
   staffsettings: { title: 'Settings', tab: 'staffcheckin', staff: true, render: staff.renderSettings, mount: staff.mountSettings },
@@ -35,6 +38,7 @@ const TABS = [
   ['standings', 'Points'],
   ['camp', 'Camp'],
   ['vendors', 'Vendors'],
+  ['drums', 'Drums'],
   ['staffcheckin', 'Staff'],
 ];
 

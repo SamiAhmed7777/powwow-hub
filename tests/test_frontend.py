@@ -35,6 +35,9 @@ SHARED = [
     ("PWH1-C-123456", "PWH1-C-123456"),
     ("PWH1-V-246829", "PWH1-V-246829"),
     ("PWH-V-ABC234", "PWH-V-ABC234"),
+    ("PWH1-G-246829", "PWH1-G-246829"),
+    ("PWH-G-ABC234", "PWH-G-ABC234"),
+    ("PWH1-G-12", "PWH1-G-12"),  # a drum group carries a code, not a number
     ("  pwh1-v-bc7234  ", "  pwh1-v-bc7234  "),  # case and surrounding space do not matter
     ("PWH1-V-12", "PWH1-V-12"),  # too short to be a code
     ("PWH-C-23456", "PWH-C-23456"),
@@ -59,6 +62,7 @@ OTHER_PAGE_LINKS = [
     "https://powwow.sami/#/schedule?s=PWH1-D-12",
     "https://powwow.sami/#/pass?s=PWH1-C-234567",
     "https://powwow.sami/#/vendors?s=PWH1-V-246829",
+    "https://powwow.sami/#/drums?s=PWH1-G-246829",
 ]
 
 # (builder in qr.js, argument, server kind, staff page its link opens)
@@ -67,6 +71,7 @@ BUILT = [
     ("campsitePayload", "234567", "campsite", "staffcamps"),
     ("vendorPayload", "246829", "vendor", "staffvendors"),
     ("vendorPayload", "BC7234", "vendor", "staffvendors"),
+    ("drumGroupPayload", "246829", "drum_group", "staffdrums"),
 ]
 
 # Runs inside the repository root: reads a JSON list on stdin, prints JSON.
@@ -288,3 +293,24 @@ class TestVendorScreens(unittest.TestCase):
     def test_every_vendor_status_and_type_has_a_label(self):
         for name in ("VENDOR_STATUS", "VENDOR_TYPES", "CAMP_STATUS"):
             self.assertLessEqual(core_names(name), ui_map(name), name)
+
+
+class TestDrumGroupScreens(unittest.TestCase):
+    def test_drum_groups_have_a_public_tab_and_page(self):
+        routes, _declared = shell_routes()
+        self.assertIn(("drums", "Drums"), tab_bar())
+        self.assertIn(("drums", "drums", "pub", "renderDrums", "pub", "mountDrums"), routes)
+
+    def test_staff_have_a_drum_list_and_a_record_page(self):
+        routes, _declared = shell_routes()
+        staff_routes = {name for (name, tab, *_rest) in routes if tab == "staffcheckin"}
+        self.assertLessEqual({"staffdrums", "staffdrum"}, staff_routes)
+        block = captured(read("powwow/static/js/staff.js"), r"const NAV = \[(.*?)\];", "the staff navigation").group(1)
+        self.assertIn("staffdrums", {name for name, _label in re.findall(r"\['(\w+)', '([^']+)'\]", block)})
+        # The desk's session picker and points ledger are on the record page.
+        source = read("powwow/static/js/staff.js")
+        self.assertIn("data-form=\"drum-checkin-form\"", source)
+        self.assertIn("<h2>Drum groups</h2>", source)  # the staff points view lists them
+
+    def test_every_drum_group_status_has_a_label(self):
+        self.assertLessEqual(core_names("DRUM_GROUP_STATUS"), ui_map("DRUM_GROUP_STATUS"))

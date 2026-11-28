@@ -2,9 +2,9 @@
 
 A small web app for a pow wow: attendees see Grand Entry times, register as
 dancers, keep a pass with a QR code, follow contest points, and register a
-campsite or a vendor booth. Staff check dancers in at the arena door, record
-placements and royalty points, and run the campground and the vendor row, all
-from a phone.
+campsite, a vendor booth or a drum group. Staff check dancers in at the arena
+door, record placements and royalty points, check drum groups in for each
+Grand Entry, and run the campground and the vendor row, all from a phone.
 
 It is one Python process and one SQLite file. Python standard library only,
 no build step, no npm, no containers.
@@ -20,6 +20,7 @@ no build step, no npm, no containers.
 | Royalty points | Royalty standings | Candidates, points by session with a reason |
 | Campsite registration and check-in | Register, pass with QR code, cancel | Waiting / checked in / checked out / cancelled; camp spot; notes |
 | Vendors | Register (type, spaces, power, arrival day) and get a pass QR code | Status tabs, check-in with a booth, check-out, edit, desk registration |
+| Drum groups | Register the group (leader, singers, drums) and get one pass QR code | Status tabs, check-in per Grand Entry with a drum/arbor, undo, points, edit, desk registration |
 
 Contest styles: Men's Northern Traditional, Southern Traditional, Grass Dance,
 Fancy Dance, Chicken Dance and Specials; Women's Northern Traditional, Southern
@@ -76,6 +77,7 @@ GET    /api/dancers/<id>/pass          GET  /api/dancers/<id>/points
 GET    /api/standings
 POST   /api/campsites                  GET/PATCH /api/campsites/<code>   POST /api/campsites/<code>/cancel
 POST   /api/vendors                    GET/PATCH /api/vendors/<code>     POST /api/vendors/<code>/cancel
+POST   /api/drum-groups                GET/PATCH /api/drum-groups/<code> POST /api/drum-groups/<code>/cancel
 ```
 
 Staff API (bearer token from `POST /api/staff/session` with the PIN):
@@ -86,6 +88,8 @@ GET/POST /api/staff/dancers            GET/PATCH /api/staff/dancers/<id>
 POST/GET/DELETE /api/staff/checkins    POST/GET/DELETE /api/staff/points
 GET  /api/staff/campsites              PATCH /api/staff/campsites/<id>      POST .../<id>/<transition>
 GET/POST /api/staff/vendors            GET/PATCH /api/staff/vendors/<id>    POST .../<id>/<transition>
+GET/POST /api/staff/drum-groups        GET/PATCH /api/staff/drum-groups/<id>  POST .../<id>/checkin|checkout|cancel|reopen
+DELETE /api/staff/drum-groups/<id>/checkins/<session>   (undo one Grand Entry check-in)
 GET/POST/PATCH /api/staff/royalty
 GET/PATCH /api/staff/event             POST /api/staff/event/pin
 POST/PATCH/DELETE /api/staff/sessions  POST/PATCH/DELETE /api/staff/categories
@@ -103,9 +107,11 @@ releases can be told apart even when they carry the same version string.
 
 A pass QR code contains a public identifier only, never a secret:
 `PWH1-D-<contestant number>` for a dancer, `PWH1-C-<campsite code>` for a
-campsite and `PWH1-V-<vendor code>` for a vendor. When the app is served over
+campsite, `PWH1-V-<vendor code>` for a vendor and `PWH1-G-<drum group code>`
+for a drum group. When the app is served over
 http(s) the code is wrapped in a link (`<origin>/#/staffcheckin?s=PWH1-D-12`,
-`#/staffcamps?s=` for a campsite, `#/staffvendors?s=` for a vendor), so a
+`#/staffcamps?s=` for a campsite, `#/staffvendors?s=` for a vendor,
+`#/staffdrums?s=` for a drum group), so a
 phone camera opens the matching staff page directly; a staff scanner that
 reads the raw code gets the same result. Staff can also type the number or
 code.
@@ -117,8 +123,9 @@ code.
   local storage only.
 - Registration asks for a phone number; the last four digits act as the
   pass's secret for later edits. Lookups by those digits are rate limited
-  (20/minute), as are campsite and vendor lookups by code (300/minute each,
-  shared by phones behind one address) and all anonymous writes (60/minute).
+  (20/minute), as are campsite, vendor and drum group lookups by code
+  (300/minute each, shared by phones behind one address) and all anonymous
+  writes (60/minute).
 - `X-Forwarded-For` is trusted only when the TCP peer is loopback, that is,
   when the request arrived through the local reverse proxy.
 - Security headers on every response: a strict Content-Security-Policy (no
@@ -127,9 +134,10 @@ code.
 - Request bodies must carry `Content-Length` and are capped; chunked bodies
   are refused.
 
-The database holds names and phone numbers of dancers, campers and vendors.
-Keep the instance private (tailnet or venue network), back up the data
-directory, and delete it after the event if the organizers do not need it.
+The database holds names and phone numbers of dancers, campers, vendors and
+drum group leaders. Keep the instance private (tailnet or venue network), back
+up the data directory, and delete it after the event if the organizers do not
+need it.
 
 ## Tests
 
@@ -137,9 +145,10 @@ directory, and delete it after the event if the organizers do not need it.
 python3 -m unittest discover -s tests
 ```
 
-162 tests on Python 3.12 and 3.14: core rules, every API route including the
-permission boundaries (and a database written before the vendors table
-existed, which must gain it without losing a row), the real HTTP socket
+193 tests on Python 3.12 and 3.14: core rules, every API route including the
+permission boundaries (and databases written before the vendors table and
+before drum groups existed, which must gain them without losing a row), the
+real HTTP socket
 server, the production entry point (`serve.py` started as a subprocess,
 including one whole event over real HTTP: setup, registration, check-in,
 points, royalty, campsite and vendor lifecycle, PIN change, sign-out), the
@@ -230,9 +239,9 @@ files in the data directory, start it again, and read a new key.
 
 ### Backups and the end of the event
 
-The database holds names and phone numbers of dancers, campers and vendors. Back
+The database holds names and phone numbers of dancers, campers, vendors and
+drum group leaders. Back
 up the data directory, and delete it after the event if the organizers do not
 need it. If the instance faces the public internet, review the anonymous
-endpoints first: dancer, campsite and vendor registration accept writes from
-anyone who can reach the server.
-
+endpoints first: dancer, campsite, vendor and drum group registration accept
+writes from anyone who can reach the server.

@@ -61,6 +61,9 @@ export const clearCamp = () => store.del('camp');
 export const getVendor = () => store.get('vendor', null);
 export const setVendor = (code) => store.set('vendor', code);
 export const clearVendor = () => store.del('vendor');
+export const getDrumGroup = () => store.get('drumGroup', null);
+export const setDrumGroup = (code) => store.set('drumGroup', code);
+export const clearDrumGroup = () => store.del('drumGroup');
 
 // `token` authenticates a dancer's own pass; `staff` uses the device's staff
 // sign-in. A request carries at most one of them.

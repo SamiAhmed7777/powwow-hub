@@ -503,6 +503,57 @@ class App:
             out["id"] = row["id"]
         return out
 
+    def drum_group_public(self, row, *, with_id: bool = False, points: Optional[int] = None) -> dict:
+        """One drum group, as the public pass and the desk both read it.
+
+        A group is one registration with a leader's contact details and a size;
+        its members are not tracked individually in this version.
+        """
+        out = {
+            "code": row["code"],
+            "name": row["name"],
+            "contact_name": row["contact_name"],
+            "phone": row["phone"],
+            "group_size": row["group_size"],
+            "drums": row["drums"],
+            "notes": row["notes"],
+            "status": row["status"],
+            "drum": row["drum"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "checked_in_at": row["checked_in_at"],
+            "checked_out_at": row["checked_out_at"],
+        }
+        if points is not None:
+            out["points"] = points
+        if with_id:
+            out["id"] = row["id"]
+        return out
+
+    def drum_group_staff(self, row) -> dict:
+        """A drum group for the desk: its id, points total and check-in history."""
+        group_id = row["id"]
+        out = self.drum_group_public(
+            row, with_id=True, points=self.points_totals("drum_group").get(group_id, 0)
+        )
+        rows = self.db.all(
+            "SELECT c.session_id, c.checked_at, s.label, s.date, s.grand_entry "
+            "FROM drum_checkins c JOIN sessions s ON s.id = c.session_id "
+            "WHERE c.drum_group_id = ? ORDER BY c.checked_at, c.id",
+            (group_id,),
+        )
+        out["checkins"] = [
+            {
+                "session_id": r["session_id"],
+                "label": r["label"],
+                "date": r["date"],
+                "grand_entry": r["grand_entry"],
+                "checked_at": r["checked_at"],
+            }
+            for r in rows
+        ]
+        return out
+
     def royalty_public(self, row, totals: Optional[dict] = None) -> dict:
         if totals is None:
             totals = self.points_totals("royalty")
@@ -662,6 +713,28 @@ class App:
             "power": pick("power", lambda v: core.clean_bool(v, "power"), False),
             "arrival_date": arrival,
             "notes": pick("notes", lambda v: core.clean_text(v, "notes", max_len=core.LIMITS["vendor_notes"]), ""),
+        }
+
+    def _drum_group_fields(self, body: dict, current: Optional[dict] = None) -> dict:
+        """The questions a drum group's leader answers, on the phone or at the desk."""
+        def pick(key: str, cleaner: Callable, default: Any) -> Any:
+            if key in body:
+                return cleaner(body[key])
+            if current is not None:
+                return current[key]
+            return default() if callable(default) else default
+
+        return {
+            "name": pick("name", lambda v: core.clean_text(v, "name", max_len=core.LIMITS["name"], required=True), None),
+            "contact_name": pick(
+                "contact_name", lambda v: core.clean_text(v, "contact_name", max_len=core.LIMITS["name"], required=True), None
+            ),
+            "phone": pick("phone", lambda v: core.clean_phone(v, required=True), None),
+            "group_size": pick("group_size", lambda v: core.clean_int(v, "group_size", lo=1, hi=40), 1),
+            "drums": pick("drums", lambda v: core.clean_int(v, "drums", lo=1, hi=10), 1),
+            "notes": pick(
+                "notes", lambda v: core.clean_text(v, "notes", max_len=core.LIMITS["drum_group_notes"]), ""
+            ),
         }
 
 
@@ -1153,6 +1226,107 @@ class App:
         return json_response(200, {"ok": True})
 
     # ------------------------------------------------------------------ #
+    # Drum groups (public: register, look up, change and cancel by code)
+    # ------------------------------------------------------------------ #
+
+    def h_drum_group_create(self, req: Request) -> Response:
+        ev = self.require_event()
+        ok, retry = self.rate.hit("post:{}".format(req.client_ip), 60, 60)
+        if not ok:
+            raise ApiError(429, "rate_limited", "Too many requests, try again shortly.", retry_after=retry)
+        return self.create_drum_group(req, ev, by="self")
+
+    def create_drum_group(self, req: Request, ev: dict, *, by: str) -> Response:
+        """Register a drum group: by its leader (`self`) or at the desk (`staff`)."""
+        fields = self._drum_group_fields(req.body)
+        for key in ("name", "contact_name", "phone"):
+            if fields[key] is None:
+                raise ApiError(400, "missing", "{} is required".format(key))
+        now_iso = core.utc_now_iso(self.now())
+        with self.db.write() as conn:
+            for _ in range(8):
+                code = core.random_code(6)
+                if not conn.execute("SELECT 1 FROM drum_groups WHERE code = ?", (code,)).fetchone():
+                    break
+            else:
+                raise ApiError(500, "code_exhausted", "Could not allocate a drum group code")
+            conn.execute(
+                "INSERT INTO drum_groups (code, name, contact_name, phone, group_size, drums, notes, status, "
+                "created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'registered', ?, ?, ?)",
+                (
+                    code,
+                    fields["name"],
+                    fields["contact_name"],
+                    fields["phone"],
+                    fields["group_size"],
+                    fields["drums"],
+                    fields["notes"],
+                    by,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = conn.execute("SELECT * FROM drum_groups WHERE code = ?", (code,)).fetchone()
+            self.audit(conn, by, "drum_group.create", code)
+        # The desk goes straight to the record it just made, which is found by id.
+        return json_response(201, {"drum_group": self.drum_group_public(row, with_id=by == "staff", points=0)})
+
+    def _drum_group_by_code(self, code: str):
+        if not re.fullmatch(r"[A-Z2-9]{6}", code.upper()):
+            raise ApiError(404, "not_found", "No drum group registration with that code.")
+        row = self.db.one("SELECT * FROM drum_groups WHERE code = ?", (code.upper(),))
+        if not row:
+            raise ApiError(404, "not_found", "No drum group registration with that code.")
+        return row
+
+    def h_drum_group_get(self, req: Request, code: str) -> Response:
+        self.require_event()
+        self._code_gate(req, "drum")
+        row = self._drum_group_by_code(code)
+        points = self.points_totals("drum_group").get(row["id"], 0)
+        return json_response(200, {"drum_group": self.drum_group_public(row, points=points)})
+
+    def h_drum_group_update(self, req: Request, code: str) -> Response:
+        self.require_event()
+        self._code_gate(req, "drum")
+        row = self._drum_group_by_code(code)
+        if row["status"] != "registered":
+            raise ApiError(409, "bad_state", "Only a registration that is still waiting can be changed.")
+        fields = self._drum_group_fields(req.body, current=row)
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE drum_groups SET name = ?, contact_name = ?, phone = ?, group_size = ?, drums = ?, "
+                "notes = ?, updated_at = ? WHERE id = ?",
+                (
+                    fields["name"],
+                    fields["contact_name"],
+                    fields["phone"],
+                    fields["group_size"],
+                    fields["drums"],
+                    fields["notes"],
+                    core.utc_now_iso(self.now()),
+                    row["id"],
+                ),
+            )
+            self.audit(conn, "self", "drum_group.update", code.upper())
+        return json_response(200, {"drum_group": self.drum_group_public(self._drum_group_by_code(code))})
+
+    def h_drum_group_cancel(self, req: Request, code: str) -> Response:
+        self.require_event()
+        self._code_gate(req, "drum")
+        row = self._drum_group_by_code(code)
+        if row["status"] != "registered":
+            raise ApiError(409, "bad_state", "This registration can no longer be cancelled here; ask at drum check-in.")
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE drum_groups SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                (core.utc_now_iso(self.now()), row["id"]),
+            )
+            self.audit(conn, "self", "drum_group.cancel", code.upper())
+        return json_response(200, {"ok": True})
+
+    # ------------------------------------------------------------------ #
     # Staff handlers
     # ------------------------------------------------------------------ #
 
@@ -1188,6 +1362,7 @@ class App:
         counts = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM dancers GROUP BY status")}
         camp = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM campsites GROUP BY status")}
         vend = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM vendors GROUP BY status")}
+        drums = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) AS n FROM drum_groups GROUP BY status")}
         return json_response(
             200,
             {
@@ -1212,6 +1387,12 @@ class App:
                     "checked_in": vend.get("checked_in", 0),
                     "departed": vend.get("departed", 0),
                     "cancelled": vend.get("cancelled", 0),
+                },
+                "drum_groups": {
+                    "registered": drums.get("registered", 0),
+                    "checked_in": drums.get("checked_in", 0),
+                    "departed": drums.get("departed", 0),
+                    "cancelled": drums.get("cancelled", 0),
                 },
                 "royalty": self.db.one("SELECT COUNT(*) AS n FROM royalty WHERE status = 'active'")["n"],
                 "now": core.utc_now_iso(now),
@@ -1440,7 +1621,7 @@ class App:
         ev = self.require_event()
         rules = self.rules_of(ev)
         body = req.body
-        subject_type = core.clean_choice(body.get("subject_type"), "subject_type", ("dancer", "royalty"))
+        subject_type = core.clean_choice(body.get("subject_type"), "subject_type", core.POINTS_SUBJECTS)
         subject_id = core.clean_int(body.get("subject_id"), "subject_id", lo=1, hi=10**9)
         # A placement is recorded by place number so the points always come
         # from the event rules, never from what somebody typed.
@@ -1449,7 +1630,7 @@ class App:
             body.get("reason") if place is None else "place", "reason", core.POINTS_REASONS[subject_type]
         )
         if reason == "checkin":
-            raise ApiError(400, "invalid", "Check-in points are awarded by checking the dancer in.")
+            raise ApiError(400, "invalid", "Check-in points are awarded at the check-in desk.")
         note = core.clean_text(body.get("note"), "note", max_len=core.LIMITS["points_note"])
         if place is not None:
             points = core.points_for_place(rules, place)
@@ -1469,12 +1650,20 @@ class App:
             if subject_type == "dancer":
                 subject = conn.execute("SELECT * FROM dancers WHERE id = ?", (subject_id,)).fetchone()
                 label = "#{} {}".format(subject["number"], subject["first_name"]) if subject else ""
+            elif subject_type == "drum_group":
+                subject = conn.execute("SELECT * FROM drum_groups WHERE id = ?", (subject_id,)).fetchone()
+                label = "{} {}".format(subject["code"], subject["name"]) if subject else ""
             else:
                 subject = conn.execute("SELECT * FROM royalty WHERE id = ?", (subject_id,)).fetchone()
                 label = subject["name"] if subject else ""
             if not subject:
                 raise ApiError(404, "not_found", "No {} with that id.".format(subject_type))
-            if subject["status"] != "active":
+            if subject_type == "drum_group":
+                # A group has no withdrawn state: a cancelled registration is
+                # the one that must not earn anything.
+                if subject["status"] == "cancelled":
+                    raise ApiError(409, "bad_state", "{} is cancelled.".format(label))
+            elif subject["status"] != "active":
                 raise ApiError(409, "withdrawn", "{} is withdrawn.".format(label))
             if session_id is not None:
                 session = conn.execute("SELECT 1 FROM sessions WHERE id = ? AND archived = 0", (session_id,)).fetchone()
@@ -1534,7 +1723,7 @@ class App:
     def h_staff_points_list(self, req: Request) -> Response:
         self.require_staff(req)
         self.require_event()
-        subject_type = core.clean_choice(req.qs("subject_type"), "subject_type", ("dancer", "royalty"))
+        subject_type = core.clean_choice(req.qs("subject_type"), "subject_type", core.POINTS_SUBJECTS)
         subject_id = self.qs_int(req.qs("subject_id"), "subject_id", lo=1, hi=10**9)
         limit = self.qs_int(req.qs("limit"), "limit", lo=1, hi=500, default=100)
         return json_response(200, {"entries": self.ledger_entries(subject_type, subject_id, limit)})
@@ -1761,6 +1950,257 @@ class App:
             {"vendor": self.vendor_public(self.db.one("SELECT * FROM vendors WHERE id = ?", (vendor_id,)), with_id=True)},
         )
 
+    # ------------------------------------------------------------------ #
+    # Drum groups at the desk
+    # ------------------------------------------------------------------ #
+
+    def h_staff_drum_groups(self, req: Request) -> Response:
+        self.require_staff(req)
+        self.require_event()
+        status = req.qs("status")
+        if status and status not in core.DRUM_GROUP_STATUS:
+            raise ApiError(400, "invalid", "Unknown status filter")
+        q = core.clean_text(req.qs("q", ""), "q", max_len=60).casefold()
+        sql = "SELECT * FROM drum_groups"
+        params: tuple = ()
+        if status:
+            sql += " WHERE status = ?"
+            params = (status,)
+        sql += " ORDER BY CASE status WHEN 'registered' THEN 0 WHEN 'checked_in' THEN 1 WHEN 'departed' THEN 2 ELSE 3 END, name, created_at"
+        totals = self.points_totals("drum_group")
+        checkin_counts = {
+            r["drum_group_id"]: r["n"]
+            for r in self.db.all("SELECT drum_group_id, COUNT(*) AS n FROM drum_checkins GROUP BY drum_group_id")
+        }
+        rows = []
+        for r in self.db.all(sql, params):
+            if q:
+                hay = "{} {} {} {} {}".format(
+                    r["code"], r["name"], r["contact_name"], r["drum"], r["notes"]
+                ).casefold()
+                if q not in hay:
+                    continue
+            item = self.drum_group_public(r, with_id=True, points=totals.get(r["id"], 0))
+            item["checkins"] = checkin_counts.get(r["id"], 0)
+            rows.append(item)
+        return json_response(200, {"drum_groups": rows})
+
+    def h_staff_drum_group_get(self, req: Request, drum_group_id: int) -> Response:
+        self.require_staff(req)
+        self.require_event()
+        row = self.db.one("SELECT * FROM drum_groups WHERE id = ?", (drum_group_id,))
+        if not row:
+            raise ApiError(404, "not_found", "No drum group registration with that id.")
+        return json_response(
+            200,
+            {
+                "drum_group": self.drum_group_staff(row),
+                "points": self.ledger_entries("drum_group", drum_group_id, 100),
+            },
+        )
+
+    def h_staff_drum_group_create(self, req: Request) -> Response:
+        self.require_staff(req)
+        return self.create_drum_group(req, self.require_event(), by="staff")
+
+    def h_staff_drum_group_update(self, req: Request, drum_group_id: int) -> Response:
+        self.require_staff(req)
+        self.require_event()
+        row = self.db.one("SELECT * FROM drum_groups WHERE id = ?", (drum_group_id,))
+        if not row:
+            raise ApiError(404, "not_found", "No drum group registration with that id.")
+        if row["status"] == "cancelled":
+            raise ApiError(409, "bad_state", "Reopen a cancelled registration before editing it.")
+        body = req.body
+        updates = {}
+        if "drum" in body:
+            updates["drum"] = core.clean_text(body["drum"], "drum", max_len=core.LIMITS["drum"])
+        if any(k in body for k in ("name", "contact_name", "phone", "group_size", "drums", "notes")):
+            fields = self._drum_group_fields(body, current=row)
+            updates.update(fields)
+        if not updates:
+            raise ApiError(400, "invalid", "Nothing to update")
+        # The audit line names the fields whose stored value this edit changes.
+        changed = sorted(k for k in updates if updates[k] != row[k])
+        with self.db.write() as conn:
+            sets = ", ".join("{} = ?".format(k) for k in updates)
+            conn.execute(
+                "UPDATE drum_groups SET {}, updated_at = ? WHERE id = ?".format(sets),
+                tuple(updates.values()) + (core.utc_now_iso(self.now()), drum_group_id),
+            )
+            detail = ",".join(changed) if changed else "no change"
+            self.audit(conn, "staff", "drum_group.update", "{} {}".format(row["code"], detail))
+        row = self.db.one("SELECT * FROM drum_groups WHERE id = ?", (drum_group_id,))
+        return json_response(200, {"drum_group": self.drum_group_staff(row)})
+
+    def h_staff_drum_group_checkin(self, req: Request, drum_group_id: int) -> Response:
+        """Check one drum group in for a Grand Entry and award the check-in points.
+
+        The group is checked in whole: one row per group per session, and the
+        points entry is the same one a dancer's check-in writes, so the staff
+        points view and the ledger read it the same way.
+        """
+        self.require_staff(req)
+        ev = self.require_event()
+        rules = self.rules_of(ev)
+        body = req.body
+        drum = None
+        if "drum" in body:
+            drum = core.clean_text(body["drum"], "drum", max_len=core.LIMITS["drum"])
+        now = self.now()
+        now_iso = core.utc_now_iso(now)
+        with self.db.write() as conn:
+            group = conn.execute("SELECT * FROM drum_groups WHERE id = ?", (drum_group_id,)).fetchone()
+            if not group:
+                raise ApiError(404, "not_found", "No drum group registration with that id.")
+            if group["status"] in ("departed", "cancelled"):
+                raise ApiError(
+                    409,
+                    "bad_state",
+                    "This drum group is {}; reopen the registration first.".format(group["status"]),
+                )
+            session_id = core.clean_int(body.get("session_id"), "session_id", lo=1, hi=10**9, required=False)
+            if session_id is None:
+                session_id = core.pick_active_session(
+                    [dict(r) for r in self.list_sessions()], rules, self.tz_of(ev), now
+                )
+            if session_id is None:
+                raise ApiError(409, "no_session", "No Grand Entry session to check this drum group in for.")
+            session = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if not session or session["archived"]:
+                raise ApiError(404, "not_found", "No session with that id.")
+            existing = conn.execute(
+                "SELECT checked_at FROM drum_checkins WHERE drum_group_id = ? AND session_id = ?",
+                (drum_group_id, session_id),
+            ).fetchone()
+            if existing:
+                raise ApiError(
+                    409,
+                    "already_checked_in",
+                    "Already checked in at {}.".format(existing["checked_at"]),
+                    checked_at=existing["checked_at"],
+                )
+            points = int(rules["checkin"])
+            ledger_id = None
+            if points > 0:
+                cur = conn.execute(
+                    "INSERT INTO ledger (subject_type, subject_id, session_id, points, reason, note, created_at, created_by) "
+                    "VALUES ('drum_group', ?, ?, ?, 'checkin', 'Checked in', ?, 'staff')",
+                    (drum_group_id, session_id, points, now_iso),
+                )
+                ledger_id = cur.lastrowid
+            cur = conn.execute(
+                "INSERT INTO drum_checkins (drum_group_id, session_id, checked_at, ledger_id) VALUES (?, ?, ?, ?)",
+                (drum_group_id, session_id, now_iso, ledger_id),
+            )
+            checkin_id = cur.lastrowid
+            conn.execute(
+                "UPDATE drum_groups SET status = 'checked_in', drum = ?, checked_in_at = ?, checked_out_at = NULL, "
+                "updated_at = ? WHERE id = ?",
+                (group["drum"] if drum is None else drum, now_iso, now_iso, drum_group_id),
+            )
+            self.audit(conn, "staff", "drum_group.checkin", "{} session={}".format(group["code"], session_id))
+        row = self.db.one("SELECT * FROM drum_groups WHERE id = ?", (drum_group_id,))
+        return json_response(
+            201,
+            {
+                "checkin": {
+                    "id": checkin_id,
+                    "drum_group_id": drum_group_id,
+                    "session_id": session_id,
+                    "checked_at": now_iso,
+                    "session": {
+                        "id": session_id,
+                        "label": session["label"],
+                        "date": session["date"],
+                        "grand_entry": session["grand_entry"],
+                    },
+                },
+                "points_awarded": points,
+                "drum_group": self.drum_group_staff(row),
+            },
+        )
+
+    def h_staff_drum_group_transition(self, req: Request, drum_group_id: int, action: str) -> Response:
+        self.require_staff(req)
+        self.require_event()
+        row = self.db.one("SELECT * FROM drum_groups WHERE id = ?", (drum_group_id,))
+        if not row:
+            raise ApiError(404, "not_found", "No drum group registration with that id.")
+        # Check-in is its own handler (it takes a session and awards points);
+        # these are the states a group must be in before each of the rest.
+        allowed = {
+            "checkout": ("checked_in",),
+            "cancel": ("registered",),
+            "reopen": ("departed", "cancelled"),
+        }[action]
+        if row["status"] not in allowed:
+            state = row["status"].replace("_", " ")
+            label = {"checkout": "checked out", "cancel": "cancelled", "reopen": "reopened"}[action]
+            raise ApiError(409, "bad_state", "This drum group is {} and cannot be {} now.".format(state, label))
+        now_iso = core.utc_now_iso(self.now())
+        with self.db.write() as conn:
+            if action == "checkout":
+                conn.execute(
+                    "UPDATE drum_groups SET status = 'departed', checked_out_at = ?, updated_at = ? WHERE id = ?",
+                    (now_iso, now_iso, drum_group_id),
+                )
+            elif action == "cancel":
+                conn.execute(
+                    "UPDATE drum_groups SET status = 'cancelled', updated_at = ? WHERE id = ?", (now_iso, drum_group_id)
+                )
+            else:
+                conn.execute(
+                    "UPDATE drum_groups SET status = 'registered', checked_in_at = NULL, checked_out_at = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (now_iso, drum_group_id),
+                )
+            self.audit(conn, "staff", "drum_group." + action, row["code"])
+        row = self.db.one("SELECT * FROM drum_groups WHERE id = ?", (drum_group_id,))
+        return json_response(200, {"drum_group": self.drum_group_staff(row)})
+
+    def h_staff_drum_group_checkin_undo(self, req: Request, drum_group_id: int, session_id: int) -> Response:
+        """Undo one Grand Entry check-in: the points it earned are reversed, not deleted."""
+        self.require_staff(req)
+        self.require_event()
+        reversed_points = 0
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM drum_checkins WHERE drum_group_id = ? AND session_id = ?", (drum_group_id, session_id)
+            ).fetchone()
+            if not row:
+                raise ApiError(404, "not_found", "That drum group is not checked in for this session.")
+            if row["ledger_id"]:
+                entry = conn.execute("SELECT * FROM ledger WHERE id = ?", (row["ledger_id"],)).fetchone()
+                already = conn.execute("SELECT 1 FROM ledger WHERE reverses_id = ?", (row["ledger_id"],)).fetchone()
+                if entry and not already:
+                    conn.execute(
+                        "INSERT INTO ledger (subject_type, subject_id, session_id, points, reason, note, reverses_id, "
+                        "created_at, created_by) VALUES ('drum_group', ?, ?, ?, 'manual', ?, ?, ?, 'staff')",
+                        (
+                            drum_group_id,
+                            session_id,
+                            -int(entry["points"]),
+                            "Check-in undone (reverses entry #{})".format(entry["id"]),
+                            entry["id"],
+                            core.utc_now_iso(self.now()),
+                        ),
+                    )
+                    reversed_points = -int(entry["points"])
+            conn.execute("DELETE FROM drum_checkins WHERE id = ?", (row["id"],))
+            left = conn.execute(
+                "SELECT COUNT(*) AS n FROM drum_checkins WHERE drum_group_id = ?", (drum_group_id,)
+            ).fetchone()["n"]
+            if not left:
+                # No Grand Entry left on the record: the group is waiting again.
+                conn.execute(
+                    "UPDATE drum_groups SET status = 'registered', checked_in_at = NULL, updated_at = ? "
+                    "WHERE id = ? AND status = 'checked_in'",
+                    (core.utc_now_iso(self.now()), drum_group_id),
+                )
+            self.audit(conn, "staff", "drum_group.checkin_undo", "group={} session={}".format(drum_group_id, session_id))
+        return json_response(200, {"ok": True, "points_reversed": reversed_points})
+
     def h_staff_royalty_list(self, req: Request) -> Response:
         self.require_staff(req)
         self.require_event()
@@ -1913,8 +2353,10 @@ class App:
             if not row:
                 raise ApiError(404, "not_found", "No session with that id.")
             used = conn.execute(
-                "SELECT (SELECT COUNT(*) FROM checkins WHERE session_id = ?) + (SELECT COUNT(*) FROM ledger WHERE session_id = ?)",
-                (session_id, session_id),
+                "SELECT (SELECT COUNT(*) FROM checkins WHERE session_id = ?) "
+                "+ (SELECT COUNT(*) FROM drum_checkins WHERE session_id = ?) "
+                "+ (SELECT COUNT(*) FROM ledger WHERE session_id = ?)",
+                (session_id, session_id, session_id),
             ).fetchone()[0]
             if used:
                 conn.execute("UPDATE sessions SET archived = 1 WHERE id = ?", (session_id,))
@@ -1988,7 +2430,7 @@ class App:
     # renames itself to afterwards, so the server fills the names in.
     PAGE_TITLE_MARK = "__PAGE_TITLE__"
     PAGE_DESCRIPTION_MARK = "__PAGE_DESCRIPTION__"
-    GENERIC_DESCRIPTION = ("Grand Entry times, dancer check-in, contest points, campsite and vendor "
+    GENERIC_DESCRIPTION = ("Grand Entry times, dancer check-in, contest points, campsite, vendor and drum group "
                             "registration for your pow wow.")
 
     def page_head(self) -> tuple:
@@ -1997,7 +2439,7 @@ class App:
         name = str(event.get("name") or "").strip() if event else ""
         if not name:
             return APP_NAME, self.GENERIC_DESCRIPTION
-        description = ("Grand Entry times, dancer check-in, contest points, campsite and vendor "
+        description = ("Grand Entry times, dancer check-in, contest points, campsite, vendor and drum group "
                        "registration for {}.".format(name))
         return name, description
 
@@ -2081,6 +2523,10 @@ class App:
         r(("GET", re.compile(r"^/api/vendors/([^/]+)$"), self.h_vendor_get, ("code",)))
         r(("PATCH", re.compile(r"^/api/vendors/([^/]+)$"), self.h_vendor_update, ("code",)))
         r(("POST", re.compile(r"^/api/vendors/([^/]+)/cancel$"), self.h_vendor_cancel, ("code",)))
+        r(("POST", re.compile(r"^/api/drum-groups$"), self.h_drum_group_create, None))
+        r(("GET", re.compile(r"^/api/drum-groups/([^/]+)$"), self.h_drum_group_get, ("code",)))
+        r(("PATCH", re.compile(r"^/api/drum-groups/([^/]+)$"), self.h_drum_group_update, ("code",)))
+        r(("POST", re.compile(r"^/api/drum-groups/([^/]+)/cancel$"), self.h_drum_group_cancel, ("code",)))
         r(("POST", re.compile(r"^/api/staff/session$"), self.h_staff_login, None))
         r(("DELETE", re.compile(r"^/api/staff/session$"), self.h_staff_logout, None))
         r(("GET", re.compile(r"^/api/staff/summary$"), self.h_staff_summary, None))
@@ -2105,6 +2551,27 @@ class App:
                 re.compile(r"^/api/staff/vendors/(\d+)/(checkin|checkout|cancel|reopen)$"),
                 self.h_staff_vendor_transition,
                 ("vendor_id", "action"),
+            )
+        )
+        r(("GET", re.compile(r"^/api/staff/drum-groups$"), self.h_staff_drum_groups, None))
+        r(("POST", re.compile(r"^/api/staff/drum-groups$"), self.h_staff_drum_group_create, None))
+        r(("GET", re.compile(r"^/api/staff/drum-groups/(\d+)$"), self.h_staff_drum_group_get, ("drum_group_id",)))
+        r(("PATCH", re.compile(r"^/api/staff/drum-groups/(\d+)$"), self.h_staff_drum_group_update, ("drum_group_id",)))
+        r(("POST", re.compile(r"^/api/staff/drum-groups/(\d+)/checkin$"), self.h_staff_drum_group_checkin, ("drum_group_id",)))
+        r(
+            (
+                "DELETE",
+                re.compile(r"^/api/staff/drum-groups/(\d+)/checkins/(\d+)$"),
+                self.h_staff_drum_group_checkin_undo,
+                ("drum_group_id", "session_id"),
+            )
+        )
+        r(
+            (
+                "POST",
+                re.compile(r"^/api/staff/drum-groups/(\d+)/(checkout|cancel|reopen)$"),
+                self.h_staff_drum_group_transition,
+                ("drum_group_id", "action"),
             )
         )
         r(("PATCH", re.compile(r"^/api/staff/campsites/(\d+)$"), self.h_staff_campsite_update, ("campsite_id",)))

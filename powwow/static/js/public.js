@@ -1,15 +1,16 @@
 // Attendee-facing views: schedule, dancer registration and pass, standings,
-// campsite and vendor registration and passes.
+// campsite, vendor and drum group registration and passes.
 
 import {
-  api, getPass, setPass, clearPass, getCamp, setCamp, clearCamp, getVendor, setVendor, clearVendor, store,
+  api, getPass, setPass, clearPass, getCamp, setCamp, clearCamp, getVendor, setVendor, clearVendor,
+  getDrumGroup, setDrumGroup, clearDrumGroup, store,
 } from './api.js';
 import {
   esc, field, formValues, validTz, fmtDateRange, fmtDay, fmtTime, fmtStamp, minutesLabel,
-  describeRemaining, ordinal, statusChip, CAMP_STATUS, UNITS, VENDOR_STATUS, VENDOR_TYPES, alertBox, emptyBox, toast, busy,
-  confirmAction, showFormError, clearFormError, bind, ledgerRows, groupBy,
+  describeRemaining, ordinal, statusChip, CAMP_STATUS, UNITS, VENDOR_STATUS, VENDOR_TYPES, DRUM_GROUP_STATUS,
+  alertBox, emptyBox, toast, busy, confirmAction, showFormError, clearFormError, bind, ledgerRows, groupBy,
 } from './ui.js';
-import { campsitePayload, dancerPayload, vendorPayload, parseQr } from './qr.js';
+import { campsitePayload, dancerPayload, vendorPayload, drumGroupPayload, parseQr } from './qr.js';
 
 const COMMON_TZ = [
   'America/Denver', 'America/Edmonton', 'America/Chicago', 'America/New_York', 'America/Toronto',
@@ -820,7 +821,7 @@ export function mountVendors(root, p, ctx) {
         const v = formValues(form);
         // A pass read with the phone camera arrives as a code or as its link.
         const hit = parseQr(v.code);
-        if (hit && hit.kind !== 'vendor') return showFormError(form, { message: `That code is a ${hit.kind} pass, not a vendor code.` });
+        if (hit && hit.kind !== 'vendor') return showFormError(form, { message: `That code is a ${hit.kind.replace('_', ' ')} pass, not a vendor code.` });
         const normalized = hit ? hit.code : v.code.toUpperCase().replace(/[^A-Z0-9]/g, '');
         try {
           await busy(form.querySelector('[type=submit]'), () => api('GET', `/vendors/${encodeURIComponent(normalized)}`));
@@ -865,6 +866,190 @@ export function mountVendors(root, p, ctx) {
       },
       forget: () => {
         clearVendor();
+        ctx.refresh();
+      },
+    },
+  });
+}
+
+// ---------------------------------------------------------- drum groups ----
+
+// The questions a drum group's leader answers, prefilled from `v` when editing.
+// A group is one registration: its members are not listed here on purpose.
+export function drumGroupFields(v = {}, { autofill = false } = {}) {
+  const ac = (kind) => (autofill ? ` autocomplete="${kind}"` : '');
+  return `
+    <div class="grid2">
+      ${field('Drum group name', `<input name="name" required maxlength="60"${ac('organization')} value="${esc(v.name || '')}">`)}
+      ${field('Lead singer or contact', `<input name="contact_name" required maxlength="60"${ac('name')} value="${esc(v.contact_name || '')}">`)}
+    </div>
+    ${field('Mobile phone', `<input name="phone" type="tel" inputmode="tel" required minlength="7" maxlength="20"${ac('tel')} value="${esc(v.phone || '')}">`, 'Used to reach the group during the gathering. Only staff can see it.')}
+    <div class="grid2">
+      ${field('Singers in the group', `<input name="group_size" type="number" min="1" max="40" required inputmode="numeric" value="${Number(v.group_size) || 1}">`)}
+      ${field('Drums you bring', `<input name="drums" type="number" min="1" max="10" required inputmode="numeric" value="${Number(v.drums) || 1}">`, 'One big drum, plus any hand drums.')}
+    </div>
+    ${field('Anything the drum crew should know? (optional)', `<textarea name="notes" maxlength="300">${esc(v.notes || '')}</textarea>`)}`;
+}
+
+// What the registration and edit forms send.
+export const drumGroupBody = (v) => ({
+  name: v.name,
+  contact_name: v.contact_name,
+  phone: v.phone,
+  group_size: Number(v.group_size),
+  drums: Number(v.drums),
+  notes: v.notes,
+});
+
+function drumGroupFormHtml(message) {
+  const v = store.get('drumGroupDraft', {}) || {};
+  return `
+  <h1>Drum group registration</h1>
+  <p class="lead">Register the group once and show its code at drum check-in. The group is checked in as a whole and earns points for each Grand Entry it sings at.</p>
+  ${message ? alertBox('warn', esc(message)) : ''}
+  <form class="card form" data-form="drum-group">
+    <h2>Register a drum group</h2>
+    ${drumGroupFields(v, { autofill: true })}
+    <button class="btn btn-primary btn-block" type="submit">Register the drum group</button>
+  </form>
+  <form class="card form" data-form="drum-lookup">
+    <h2>Already registered?</h2>
+    ${field('Drum group code', '<input name="code" required maxlength="30" autocomplete="off" class="mono" placeholder="e.g. K7PW2X">')}
+    <button class="btn btn-block" type="submit">Show my drum group pass</button>
+  </form>`;
+}
+
+export async function renderDrums(p, ctx) {
+  const boot = await ctx.bootstrap();
+  const code = getDrumGroup();
+  if (!code) return drumGroupFormHtml('');
+  try {
+    const data = await api('GET', `/drum-groups/${encodeURIComponent(code)}`);
+    return drumGroupCardHtml(data.drum_group, boot);
+  } catch (err) {
+    if (err.status === 404) {
+      clearDrumGroup();
+      return drumGroupFormHtml('That drum group code is not recognised. Register below.');
+    }
+    throw err;
+  }
+}
+
+function drumGroupCardHtml(g, boot) {
+  const tz = boot.event.tz;
+  const [label, cls] = DRUM_GROUP_STATUS[g.status] || ['Registered', 'chip-info'];
+  let note;
+  if (g.status === 'registered') note = alertBox('info', '<strong>Registered.</strong> Show this code at drum check-in when you arrive.');
+  else if (g.status === 'checked_in') note = alertBox('ok', `<strong>Checked in.</strong> Welcome!${g.checked_in_at ? ` Arrived ${esc(fmtStamp(g.checked_in_at, tz))}.` : ''}`);
+  else if (g.status === 'departed') note = alertBox('info', 'Checked out. Thank you for singing with us.');
+  else note = alertBox('danger', 'This registration was cancelled. Ask at drum check-in if that was a mistake.');
+  const editable = g.status === 'registered';
+  return `
+  <h1>Drum group pass</h1>
+  <section class="card pass" aria-label="Drum group pass">
+    <div class="pass-head">
+      <div class="pass-top">
+        <p class="eyebrow">Drum group code</p>
+        <div class="big-number mono">${esc(g.code)}</div>
+      </div>
+      <div class="qr" data-qr="${drumGroupPayload(g.code)}" data-qr-size="164"></div>
+      <div class="pass-id">
+        <h2>${esc(g.name)}</h2>
+        <p>${g.group_size} ${g.group_size === 1 ? 'singer' : 'singers'} · ${g.drums} ${g.drums === 1 ? 'drum' : 'drums'}</p>
+        ${g.drum ? `<p>Drum <strong>${esc(g.drum)}</strong></p>` : ''}
+        <p class="muted">Led by ${esc(g.contact_name)}</p>
+      </div>
+    </div>
+    <p class="pass-status"><span class="chip ${cls}">${label}</span> <span class="chip">${g.points} pts</span></p>
+    ${note}
+  </section>
+  ${
+    editable
+      ? `<section class="card">
+          <h2>Registration details</h2>
+          <dl class="facts"><div><dt>Contact</dt><dd>${esc(g.contact_name)}</dd></div><div><dt>Phone</dt><dd>${esc(g.phone)}</dd></div>${g.notes ? `<div><dt>Notes</dt><dd>${esc(g.notes)}</dd></div>` : ''}</dl>
+          <div class="row actions">
+            <button class="btn" data-action="edit" aria-expanded="false" aria-controls="drum-edit">Edit details</button>
+            <button class="btn btn-danger" data-action="cancel">Cancel registration</button>
+          </div>
+          <form id="drum-edit" class="form" data-form="drum-edit" hidden>
+            ${drumGroupFields(g)}
+            <div class="row actions"><button class="btn btn-primary" type="submit">Save changes</button><button class="btn btn-ghost" type="button" data-action="edit-close">Cancel</button></div>
+          </form>
+        </section>`
+      : ''
+  }
+  <button class="btn btn-ghost btn-block" data-action="forget">Remove this drum group from this phone</button>`;
+}
+
+export function mountDrums(root, p, ctx) {
+  const code = getDrumGroup();
+  bind(root, ctx.signal, {
+    submit: {
+      'drum-group': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        store.set('drumGroupDraft', v);
+        try {
+          const data = await busy(form.querySelector('[type=submit]'), () => api('POST', '/drum-groups', drumGroupBody(v)));
+          store.del('drumGroupDraft');
+          setDrumGroup(data.drum_group.code);
+          toast('Drum group registered', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      'drum-lookup': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        // A pass read with the phone camera arrives as a code or as its link.
+        const hit = parseQr(v.code);
+        if (hit && hit.kind !== 'drum_group') return showFormError(form, { message: `That code is a ${hit.kind.replace('_', ' ')} pass, not a drum group code.` });
+        const normalized = hit ? hit.code : v.code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('GET', `/drum-groups/${encodeURIComponent(normalized)}`));
+          setDrumGroup(normalized);
+          toast('Drum group pass saved on this phone', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+      'drum-edit': async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('PATCH', `/drum-groups/${encodeURIComponent(code)}`, drumGroupBody(v)));
+          toast('Drum group details saved', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+    click: {
+      edit: (btn) => {
+        const form = document.getElementById('drum-edit');
+        form.hidden = !form.hidden;
+        btn.setAttribute('aria-expanded', String(!form.hidden));
+      },
+      'edit-close': () => {
+        document.getElementById('drum-edit').hidden = true;
+        root.querySelector('[data-action=edit]')?.setAttribute('aria-expanded', 'false');
+      },
+      cancel: async (btn) => {
+        if (!confirmAction('Cancel this drum group registration?')) return;
+        try {
+          await busy(btn, () => api('POST', `/drum-groups/${encodeURIComponent(code)}/cancel`));
+          toast('Drum group registration cancelled');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
+      forget: () => {
+        clearDrumGroup();
         ctx.refresh();
       },
     },

@@ -62,6 +62,8 @@ LIMITS = {
     "booth_detail": 40,
     "vendor_goods": 200,
     "vendor_notes": 300,
+    "drum_group_notes": 300,
+    "drum": 24,  # the drum or arbor a group is assigned at check-in
     "points_note": 120,
     "staff_label": 40,
 }
@@ -72,10 +74,16 @@ UNIT_TYPES = ("tent", "rv", "tipi", "van", "other")
 # A vendor moves through the same arrival states as a campsite.
 VENDOR_STATUS = ("registered", "checked_in", "departed", "cancelled")
 VENDOR_TYPES = ("food", "jewelry", "art", "clothing", "music", "info", "other")
+# A drum group arrives and leaves like a vendor: it is one group, checked in whole.
+DRUM_GROUP_STATUS = ("registered", "checked_in", "departed", "cancelled")
 SESSION_STATUSES = ("upcoming", "checkin_open", "live", "closed")
+# What the points ledger can hold. A drum group earns like a dancer: one entry
+# per Grand Entry check-in, plus placements and manual adjustments.
+POINTS_SUBJECTS = ("dancer", "royalty", "drum_group")
 POINTS_REASONS = {
     "dancer": ("checkin", "place", "manual"),
     "royalty": ("attendance", "participation", "platform", "manual"),
+    "drum_group": ("checkin", "place", "manual"),
 }
 
 # How long a staff sign-in lasts (seconds). Re-entering the PIN is cheap, and
@@ -345,17 +353,19 @@ def qr_payload(kind: str, ident: Any) -> str:
         return "{}-C-{}".format(QR_PREFIX, ident)
     if kind == "vendor":
         return "{}-V-{}".format(QR_PREFIX, ident)
+    if kind == "drum_group":
+        return "{}-G-{}".format(QR_PREFIX, ident)
     raise ValueError("unknown qr kind: {}".format(kind))
 
 
 # Kind letter, then a contestant number (at most six digits, no leading zero)
-# or a six-character campsite or vendor code. Plain ASCII only, and only
-# spaces, tabs and line breaks are forgiven at the two ends: exactly what the
-# browser reads (parseQr() in static/js/qr.js).
-_QR_RE = re.compile(r"^(?:PWH|PWH1)-(D|C|V)-([1-9][0-9]{0,5}|[A-Z2-9]{6})$", re.IGNORECASE | re.ASCII)
+# or a six-character campsite, vendor or drum group code. Plain ASCII only, and
+# only spaces, tabs and line breaks are forgiven at the two ends: exactly what
+# the browser reads (parseQr() in static/js/qr.js).
+_QR_RE = re.compile(r"^(?:PWH|PWH1)-(D|C|V|G)-([1-9][0-9]{0,5}|[A-Z2-9]{6})$", re.IGNORECASE | re.ASCII)
 _QR_EDGES = " \t\r\n\f\v"
 
-_QR_KINDS = {"D": "dancer", "C": "campsite", "V": "vendor"}
+_QR_KINDS = {"D": "dancer", "C": "campsite", "V": "vendor", "G": "drum_group"}
 
 
 def parse_qr(text: str) -> Optional[dict]:

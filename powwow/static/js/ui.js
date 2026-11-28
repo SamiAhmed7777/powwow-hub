@@ -145,6 +145,14 @@ export const VENDOR_STATUS = {
   cancelled: ['Cancelled', 'chip-danger'],
 };
 
+// A drum group arrives and leaves like a vendor, but is checked in whole.
+export const DRUM_GROUP_STATUS = {
+  registered: ['Registered', 'chip-info'],
+  checked_in: ['Checked in', 'chip-ok'],
+  departed: ['Checked out', ''],
+  cancelled: ['Cancelled', 'chip-danger'],
+};
+
 export const alertBox = (kind, html) =>
   `<div class="alert alert-${kind}" role="${kind === 'danger' ? 'alert' : 'status'}">${html}</div>`;
 
@@ -300,6 +308,13 @@ export const AUDIT_LABEL = {
   'vendor.checkout': 'Checked a vendor out',
   'vendor.cancel': 'Cancelled a vendor',
   'vendor.reopen': 'Reopened a vendor',
+  'drum_group.create': 'Registered a drum group',
+  'drum_group.update': 'Edited a drum group',
+  'drum_group.checkin': 'Checked a drum group in',
+  'drum_group.checkin_undo': 'Undid a drum group check-in',
+  'drum_group.checkout': 'Checked a drum group out',
+  'drum_group.cancel': 'Cancelled a drum group',
+  'drum_group.reopen': 'Reopened a drum group',
   'royalty.create': 'Added royalty',
   'royalty.update': 'Edited royalty',
   'session.create': 'Added a session',
