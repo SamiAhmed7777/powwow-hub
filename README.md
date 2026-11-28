@@ -236,14 +236,3 @@ need it. If the instance faces the public internet, review the anonymous
 endpoints first: dancer, campsite and vendor registration accept writes from
 anyone who can reach the server.
 
-## Deploying from an organisation's own tooling (optional)
-
-This repository carries no organisation-specific deployment scripts. The ones
-this project was developed with need a deployment tool, a DNS command and a
-private network that most installations do not have, so they are kept outside
-this repository, next to the tooling they belong to. The install above is the
-path that needs none of that.
-
-If your organisation already deploys services with its own tool, point it at
-`deploy/powwow-hub.service.template` (fill in the placeholders from
-`deploy/config.env`) or at the app's own entry point, `serve.py`.
