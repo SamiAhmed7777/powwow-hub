@@ -17,6 +17,7 @@ import time
 import traceback
 from collections import deque
 from datetime import datetime, timezone
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -1982,6 +1983,39 @@ class App:
     # Static files
     # ------------------------------------------------------------------ #
 
+    # The page's head names the EVENT, not the app. A link preview, a crawler, or a
+    # phone whose JavaScript has not run yet reads this markup, not what the page
+    # renames itself to afterwards, so the server fills the names in.
+    PAGE_TITLE_MARK = "__PAGE_TITLE__"
+    PAGE_DESCRIPTION_MARK = "__PAGE_DESCRIPTION__"
+    GENERIC_DESCRIPTION = ("Grand Entry times, dancer check-in, contest points, campsite and vendor "
+                            "registration for your pow wow.")
+
+    def page_head(self) -> tuple:
+        """The event's name and the description for the page's head."""
+        event = self.get_event()
+        name = str(event.get("name") or "").strip() if event else ""
+        if not name:
+            return APP_NAME, self.GENERIC_DESCRIPTION
+        description = ("Grand Entry times, dancer check-in, contest points, campsite and vendor "
+                       "registration for {}.".format(name))
+        return name, description
+
+    def fill_page_marks(self, data: bytes, as_json: bool = False) -> bytes:
+        """Put the event's name into the markup.
+
+        HTML and JSON need different escaping: the same name is markup in one and a
+        string literal in the other, and each has its own way of breaking out.
+        """
+        title, description = self.page_head()
+        encode = (lambda value: json.dumps(value)[1:-1]) if as_json else escape
+        marks = {self.PAGE_TITLE_MARK: encode(title), self.PAGE_DESCRIPTION_MARK: encode(description)}
+        # ONE pass: the text that is written is never scanned again, so an event whose
+        # NAME contains a marker cannot make that marker reappear in the page.
+        filled = re.sub(r"__PAGE_TITLE__|__PAGE_DESCRIPTION__",
+                        lambda match: marks[match.group(0)], data.decode("utf-8"))
+        return filled.encode("utf-8")
+
     def serve_static(self, path: str, method: str, headers) -> Response:
         rel = unquote(urlsplit(path).path).lstrip("/") or "index.html"
         if rel.split("/", 1)[0] == "api":
@@ -1998,18 +2032,24 @@ class App:
                     return self._text(404, "Not found")
             else:
                 return self._text(404, "Not found")
-        stat = candidate.stat()
-        etag = '"{}"'.format(hashlib.sha1("{}-{}".format(stat.st_mtime_ns, stat.st_size).encode()).hexdigest()[:20])
-        if headers.get("If-None-Match") == etag:
-            return Response(304, b"", "text/plain", {"ETag": etag, "Cache-Control": "no-cache"})
         ext = candidate.suffix.lower()
         content_type = CONTENT_TYPES.get(ext, "application/octet-stream")
-        cache = "no-cache"
-        extra = {"ETag": etag, "Cache-Control": cache}
+        extra = {"Cache-Control": "no-cache"}
         if ext in (".html", ".webmanifest") or candidate.name == "sw.js":
             extra["Cache-Control"] = "no-cache"
-        data = b"" if method == "HEAD" else candidate.read_bytes()
-        return Response(200, data, content_type, extra)
+        data = candidate.read_bytes()
+        if candidate.name == "index.html":
+            data = self.fill_page_marks(data)
+        elif candidate.name == "manifest.webmanifest":
+            data = self.fill_page_marks(data, as_json=True)
+        # The tag must follow the bytes that are SERVED: the page's title carries the
+        # event's name, so a tag built from the file alone would let a stale title be
+        # answered out of a cache.
+        etag = '"{}"'.format(hashlib.sha1(data).hexdigest()[:20])
+        extra["ETag"] = etag
+        if headers.get("If-None-Match") == etag:
+            return Response(304, b"", "text/plain", {"ETag": etag, "Cache-Control": "no-cache"})
+        return Response(200, b"" if method == "HEAD" else data, content_type, extra)
 
     @staticmethod
     def _text(status: int, text: str) -> Response:
