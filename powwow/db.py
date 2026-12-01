@@ -5,9 +5,34 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
+
+from . import core, payments
 
 SCHEMA_VERSION = 1
+
+# The ways this event accepts payment. Powwow Hub is one event, not a set of
+# organizations, so a method belongs to the event itself: one row per method,
+# replaced in place. ``handle`` is the account or address a payer sends to,
+# ``amount`` an optional preset (coin units for MazaCoin and Bitcoin, AVAX for
+# MAZA-S; US dollars for USDC, PayPal, Cash App and Venmo), ``enabled``
+# whether the public pages offer it. payments.py turns a row into the exact
+# string a payment QR code encodes; the method list comes from there, so the
+# table's CHECK and every list in the app share one order.
+_PAYMENT_METHODS_SQL = ", ".join("'{}'".format(m) for m in payments.PAYMENT_METHODS)
+
+PAYMENT_METHODS_DDL = (
+    "CREATE TABLE IF NOT EXISTS payment_methods ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "method TEXT NOT NULL CHECK (method IN (" + _PAYMENT_METHODS_SQL + ")), "
+    "handle TEXT NOT NULL, "
+    "label TEXT NOT NULL DEFAULT '', "
+    "amount TEXT NOT NULL DEFAULT '', "
+    "enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)), "
+    "created_at TEXT NOT NULL, "
+    "updated_at TEXT NOT NULL, "
+    "UNIQUE (method));"
+)
 
 # The points ledger, in one place: SCHEMA creates it and _migrate_ledger()
 # rebuilds it on a database written before drum groups existed (SQLite cannot
@@ -193,6 +218,9 @@ CREATE TABLE IF NOT EXISTS drum_checkins (
 );
 CREATE INDEX IF NOT EXISTS drum_checkins_session ON drum_checkins (session_id);
 
+"""
+    + PAYMENT_METHODS_DDL
+    + """
 CREATE TABLE IF NOT EXISTS audit (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     at     TEXT NOT NULL,
@@ -329,3 +357,64 @@ class Database:
     def meta_delete(self, key: str) -> None:
         with self.write() as conn:
             conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+    # -- payment methods (the event's own) ---------------------------------- #
+
+    def list_payment_methods(self) -> list:
+        """The ways this event accepts payment, in the one order they are shown."""
+        rows = self.all(
+            "SELECT method, handle, label, amount, enabled FROM payment_methods"
+        )
+        order = {method: index for index, method in enumerate(payments.PAYMENT_METHODS)}
+        rows = sorted(rows, key=lambda row: order.get(row["method"], len(order)))
+        return [payments.method_row(row) for row in rows]
+
+    def set_payment_method(self, method: str, handle: str, label: str = "",
+                           amount: str = "", enabled: bool = True,
+                           now: Optional[str] = None) -> dict:
+        """Add a method, or replace the one already saved under that name.
+
+        One row per method: saving the same method again updates it, so a page
+        never shows two PayPal entries. The handle and the amount are validated
+        here, by the module that builds the payload, so no row can hold a value
+        a wallet would refuse: a method that cannot make a real code must never
+        be stored.
+        """
+        now = now or core.utc_now_iso()
+        method = payments.validate_method(method)
+        handle = payments.validate_handle(method, handle)
+        if method in ("maza_s", "usdc"):
+            # A chain amount, kept as given: the caller has already built the
+            # payload, which validates it (native wei for MAZA-S, the token's
+            # decimals for USDC).
+            amount = str(amount or "")
+        else:
+            amount = payments.validate_amount(amount)
+        label = (label or "").strip() if isinstance(label, str) else ""
+        if len(label) > payments.LABEL_MAX:
+            raise payments.ApiError(400, "bad_label", "A label is {} characters or fewer.".format(payments.LABEL_MAX))
+        with self.write() as conn:
+            conn.execute(
+                "INSERT INTO payment_methods (method, handle, label, amount, enabled, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(method) DO UPDATE SET handle = excluded.handle, "
+                "label = excluded.label, amount = excluded.amount, enabled = excluded.enabled, "
+                "updated_at = excluded.updated_at",
+                (method, handle, label, amount, 1 if enabled else 0, now, now),
+            )
+        row = self.one("SELECT method, handle, label, amount, enabled FROM payment_methods "
+                       "WHERE method = ?", (method,))
+        return payments.method_row(row)
+
+    def delete_payment_method(self, method_or_id) -> bool:
+        """Remove a method by its name or its row id; True when a row went."""
+        if isinstance(method_or_id, bool):
+            return False
+        if isinstance(method_or_id, int):
+            sql, param = "DELETE FROM payment_methods WHERE id = ?", (method_or_id,)
+        elif isinstance(method_or_id, str) and method_or_id in payments.PAYMENT_METHODS:
+            sql, param = "DELETE FROM payment_methods WHERE method = ?", (method_or_id,)
+        else:
+            return False
+        with self.write() as conn:
+            return conn.execute(sql, param).rowcount > 0

@@ -126,6 +126,26 @@ export const REASON = {
 
 export const UNITS = { tent: 'Tent', rv: 'RV / camper', tipi: 'Tipi', van: 'Van / truck camper', other: 'Other' };
 
+// The ways to pay, in the order the server lists them (payments.PAYMENT_METHODS),
+// with the name a person reads. The key is what the API carries; the server
+// decides which ones the event offers and builds the exact string each code
+// encodes, so a page never writes a payment address of its own.
+export const PAYMENT_METHODS = [
+  ['mazacoin', 'MazaCoin'],
+  ['maza_s', 'MAZA-S'],
+  ['usdc', 'USDC'],
+  ['bitcoin', 'Bitcoin'],
+  ['paypal', 'PayPal'],
+  ['cashapp', 'Cash App'],
+  ['venmo', 'Venmo'],
+];
+
+export const paymentName = (method) => {
+  const found = PAYMENT_METHODS.find(([key]) => key === method);
+  return found ? found[1] : String(method);
+};
+
+
 // Vendor types are what core.VENDOR_TYPES lists on the server.
 export const VENDOR_TYPES = {
   food: 'Food',
@@ -325,4 +345,7 @@ export const AUDIT_LABEL = {
   'category.update': 'Edited a category',
   'category.archive': 'Archived a category',
   'category.delete': 'Deleted a category',
+  'payment_method.add': 'Added a way to pay',
+  'payment_method.update': 'Changed a way to pay',
+  'payment_method.delete': 'Removed a way to pay',
 };

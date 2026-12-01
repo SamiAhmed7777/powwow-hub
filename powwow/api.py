@@ -24,7 +24,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
-from . import core
+from . import core, payments
 from .core import ApiError
 from .db import Database
 
@@ -136,7 +136,10 @@ class Response:
         self.headers = headers or {}
 
 
-def json_response(status: int, payload: dict, headers: Optional[dict] = None) -> Response:
+def json_response(status: int, payload: Any, headers: Optional[dict] = None) -> Response:
+    """An API answer. ``payload`` is an object for almost every route; the
+    public payment methods are a bare list, as they are in Conference Hub."""
+
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     extra = {"Cache-Control": "no-store"}
     if headers:
@@ -2314,6 +2317,105 @@ class App:
             self.staff_sessions = {t: exp for t, exp in self.staff_sessions.items() if t == mine}
         return json_response(200, {"ok": True})
 
+    # -- the ways this event accepts payment --------------------------------- #
+    #
+    # A method belongs to the event, not to one page: every registration form
+    # and every pass offers the same ways to pay. The handle is public by
+    # nature (it is what a payer sends to), but a disabled method is never
+    # shown and never leaked by the public endpoint. These rows are the only
+    # place a destination comes from; nothing here is written into the source.
+
+    @staticmethod
+    def payment_payload(method: str, handle: str, amount: str = "", label: str = "") -> str:
+        """The exact string one method's QR code encodes, or payments.ApiError.
+
+        The payment module owns every rule: the handle and the amount are
+        validated there, so a code is never built from a value a wallet would
+        refuse. MAZA-S is a native Avalanche C-Chain transfer to the event's own
+        0x address, so it needs no deployment configuration; USDC's ERC-20
+        contract and decimals come from the deployment's environment.
+        """
+        return payments.payment_payload(method, handle, amount, label)
+
+    def h_payment_methods(self, req: Request) -> Response:
+        """The ways to pay, each with the exact string its QR code encodes.
+        Public: a payer needs it. An event with no methods offers none, a
+        disabled method is never listed, and a row that no longer validates
+        (its handle, or an amount that no longer fits) is never drawn."""
+        if not self.get_event():
+            return json_response(200, [])
+        out = []
+        for m in self.db.list_payment_methods():
+            if not m["enabled"]:
+                continue
+            try:
+                payload = self.payment_payload(m["method"], m["handle"], m["amount"], m["label"])
+            except payments.ApiError:
+                continue  # a row that no longer validates is never drawn
+            out.append({"method": m["method"], "label": m["label"], "handle": m["handle"], "payload": payload})
+        return json_response(200, out)
+
+    def h_staff_payment_methods(self, req: Request) -> Response:
+        """What this event accepts, in the one order every view shows."""
+        self.require_staff(req)
+        self.require_event()
+        return json_response(200, self.db.list_payment_methods())
+
+    def h_staff_payment_method_set(self, req: Request) -> Response:
+        """Add a method or replace the one already saved under that name."""
+        self.require_staff(req)
+        self.require_event()
+        try:
+            method = payments.validate_method(req.body.get("method"))
+            handle = payments.validate_handle(method, req.body.get("handle"))
+        except payments.ApiError as exc:
+            # The payment module keeps its own error class so it can stand
+            # alone; here it becomes the app's error, with the same status.
+            raise ApiError(exc.status, exc.code, exc.message)
+        label = req.body.get("label")
+        if label is None:
+            label = ""
+        if not isinstance(label, str):
+            raise ApiError(400, "invalid", "label must be text")
+        label = core.clean_text(label, "label", max_len=payments.LABEL_MAX)
+        raw_amount = req.body.get("amount")
+        if raw_amount is None:
+            raw_amount = ""
+        if isinstance(raw_amount, bool) or not isinstance(raw_amount, (str, int)):
+            raise ApiError(400, "invalid", "amount must be text or a number")
+        amount = str(raw_amount).strip()
+        try:
+            # Build the payload once to validate everything: the handle and
+            # the amount per method. A method that cannot make a real code is
+            # never stored.
+            self.payment_payload(method, handle, amount, label)
+        except payments.ApiError as exc:
+            raise ApiError(exc.status, exc.code, exc.message)
+        enabled = req.body.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ApiError(400, "invalid", "enabled must be true or false")
+        now_iso = core.utc_now_iso(self.now())
+        held = self.db.one("SELECT 1 FROM payment_methods WHERE method = ?", (method,))
+        row = self.db.set_payment_method(method, handle, label=label, amount=amount,
+                                         enabled=enabled, now=now_iso)
+        action = "payment_method.update" if held else "payment_method.add"
+        with self.db.write() as conn:
+            self.audit(conn, "staff", action, "{} {}".format(method, handle))
+        return json_response(200, {"payment_method": row,
+                                   "payment_methods": self.db.list_payment_methods()})
+
+    def h_staff_payment_method_delete(self, req: Request, method: str) -> Response:
+        """Remove a method the event no longer accepts."""
+        self.require_staff(req)
+        self.require_event()
+        if method not in payments.PAYMENT_METHODS:
+            raise ApiError(404, "not_found", "This event has no such payment method.")
+        if not self.db.delete_payment_method(method):
+            raise ApiError(404, "not_found", "This event has no such payment method.")
+        with self.db.write() as conn:
+            self.audit(conn, "staff", "payment_method.delete", method)
+        return json_response(200, {"ok": True, "payment_methods": self.db.list_payment_methods()})
+
     def h_staff_session_create(self, req: Request) -> Response:
         self.require_staff(req)
         self.require_event()
@@ -2589,6 +2691,17 @@ class App:
         r(("GET", re.compile(r"^/api/staff/event$"), self.h_staff_event_get, None))
         r(("PATCH", re.compile(r"^/api/staff/event$"), self.h_staff_event_update, None))
         r(("POST", re.compile(r"^/api/staff/event/pin$"), self.h_staff_event_pin, None))
+        r(("GET", re.compile(r"^/api/payment-methods$"), self.h_payment_methods, None))
+        r(("GET", re.compile(r"^/api/staff/payment-methods$"), self.h_staff_payment_methods, None))
+        r(("POST", re.compile(r"^/api/staff/payment-methods$"), self.h_staff_payment_method_set, None))
+        r(
+            (
+                "DELETE",
+                re.compile(r"^/api/staff/payment-methods/([^/]+)$"),
+                self.h_staff_payment_method_delete,
+                ("method",),
+            )
+        )
         r(("POST", re.compile(r"^/api/staff/sessions$"), self.h_staff_session_create, None))
         r(("PATCH", re.compile(r"^/api/staff/sessions/(\d+)$"), self.h_staff_session_update, ("session_id",)))
         r(("DELETE", re.compile(r"^/api/staff/sessions/(\d+)$"), self.h_staff_session_delete, ("session_id",)))

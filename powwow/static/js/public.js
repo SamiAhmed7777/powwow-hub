@@ -9,8 +9,9 @@ import {
   esc, field, formValues, validTz, fmtDateRange, fmtDay, fmtTime, fmtStamp, minutesLabel,
   describeRemaining, ordinal, statusChip, CAMP_STATUS, UNITS, VENDOR_STATUS, VENDOR_TYPES, DRUM_GROUP_STATUS,
   alertBox, emptyBox, toast, busy, confirmAction, showFormError, clearFormError, bind, ledgerRows, groupBy,
+  paymentName,
 } from './ui.js';
-import { campsitePayload, dancerPayload, vendorPayload, drumGroupPayload, parseQr } from './qr.js';
+import { campsitePayload, dancerPayload, vendorPayload, drumGroupPayload, parseQr, mountQr } from './qr.js';
 
 const COMMON_TZ = [
   'America/Denver', 'America/Edmonton', 'America/Chicago', 'America/New_York', 'America/Toronto',
@@ -202,6 +203,62 @@ export function categorySelect(categories, selected) {
   );
 }
 
+// --------------------------------------------------------------- paying ---- //
+
+// The ways to pay at this powwow: a picker of the methods the event offers and
+// one code at a time. The server decides which methods exist and builds the
+// exact string each code encodes, so this page never writes a payment address
+// of its own; the box carries that string in data-qr, as every code here does,
+// and the app's own QR encoder draws it. Nothing at all when the event offers
+// no way to pay (or the read fails): never an empty box.
+export async function paySection(ctx) {
+  let methods = [];
+  try {
+    methods = await api('GET', '/payment-methods');
+  } catch (err) {
+    return '';
+  }
+  if (!Array.isArray(methods) || !methods.length) return '';
+  const first = methods[0];
+  return `
+  <section class="card" aria-label="Ways to pay">
+    <h2>Pay</h2>
+    <p class="muted">Choose a way to pay, then scan the code with your wallet or payment app.</p>
+    <div class="row" role="group" aria-label="Ways to pay">
+      ${methods
+        .map(
+          (m, index) => `<button class="btn" type="button" data-pay-method="${esc(m.method)}" data-pay-payload="${esc(m.payload)}" data-pay-handle="${esc(m.handle)}" data-pay-label="${esc(m.label)}" aria-pressed="${index === 0 ? 'true' : 'false'}">${esc(paymentName(m.method))}</button>`
+        )
+        .join('')}
+    </div>
+    <p class="mono" data-pay-current-handle>${esc(first.handle)}</p>
+    <p class="muted small" data-pay-current-label>${esc(first.label)}</p>
+    <div class="qr" data-qr="${esc(first.payload)}" data-qr-size="200" data-pay-qr></div>
+    <p class="hint">The code carries the address and amount to send.</p>
+  </section>`;
+}
+
+// Wire a picker paySection() drew: the chosen method's payload goes into the
+// box's data-qr and the encoder draws it again. `signal` ends the listeners
+// when the route changes, as every other handler here does.
+export function mountPay(root, signal) {
+  const buttons = Array.from(root.querySelectorAll('[data-pay-method]'));
+  const box = root.querySelector('[data-pay-qr]');
+  if (!buttons.length || !box) return;
+  const handleLine = root.querySelector('[data-pay-current-handle]');
+  const labelLine = root.querySelector('[data-pay-current-label]');
+  const show = (chosen) => {
+    handleLine.textContent = chosen.dataset.payHandle;
+    labelLine.textContent = chosen.dataset.payLabel || '';
+    box.setAttribute('data-qr', chosen.dataset.payPayload);
+    box.textContent = '';
+    mountQr(box);
+    for (const other of buttons) other.setAttribute('aria-pressed', other === chosen ? 'true' : 'false');
+  };
+  for (const button of buttons) button.addEventListener('click', () => show(button), { signal });
+  show(buttons[0]);
+}
+
 // ------------------------------------------------------------ register ----
 
 export async function renderRegister(p, ctx) {
@@ -219,10 +276,12 @@ export async function renderRegister(p, ctx) {
     ${field('Nation, organization or drum (optional)', `<input name="affiliation" maxlength="80" value="${esc(v.affiliation || '')}">`)}
     ${field('Mobile phone', `<input name="phone" type="tel" inputmode="tel" required minlength="7" maxlength="20" autocomplete="tel" value="${esc(v.phone || '')}">`, 'Used to find your pass again on another phone. Only staff can see it.')}
     <button class="btn btn-primary btn-block" type="submit">Register and get my number</button>
-  </form>`;
+  </form>
+  ${await paySection(ctx)}`;
 }
 
 export function mountRegister(root, p, ctx) {
+  mountPay(root, ctx.signal);
   bind(root, ctx.signal, {
     submit: {
       register: async (form) => {
@@ -287,7 +346,7 @@ export async function renderPass(p, ctx) {
   const boot = await ctx.bootstrap();
   const fresh = store.get('pass-fresh', false);
   store.del('pass-fresh');
-  return passHtml(data.dancer, data.points, boot, fresh);
+  return passHtml(data.dancer, data.points, boot, fresh) + (await paySection(ctx));
 }
 
 function passHtml(d, points, boot, fresh) {
@@ -375,6 +434,7 @@ export function mountPass(root, p, ctx) {
     return;
   }
   const auth = { token: saved.token };
+  mountPay(root, ctx.signal);
   bind(root, ctx.signal, {
     click: {
       edit: (btn) => {
@@ -519,15 +579,16 @@ function campFormHtml(boot, message) {
 
 export async function renderCamp(p, ctx) {
   const boot = await ctx.bootstrap();
+  const pay = await paySection(ctx);
   const code = getCamp();
-  if (!code) return campFormHtml(boot, '');
+  if (!code) return campFormHtml(boot, '') + pay;
   try {
     const data = await api('GET', `/campsites/${encodeURIComponent(code)}`);
-    return campCardHtml(data.campsite, boot);
+    return campCardHtml(data.campsite, boot) + pay;
   } catch (err) {
     if (err.status === 404) {
       clearCamp();
-      return campFormHtml(boot, 'That campsite code is not recognised. Register below.');
+      return campFormHtml(boot, 'That campsite code is not recognised. Register below.') + pay;
     }
     throw err;
   }
@@ -604,6 +665,7 @@ const campBody = (v) => ({
 
 export function mountCamp(root, p, ctx) {
   const code = getCamp();
+  mountPay(root, ctx.signal);
   bind(root, ctx.signal, {
     submit: {
       camp: async (form) => {
@@ -734,15 +796,16 @@ function vendorFormHtml(boot, message) {
 
 export async function renderVendors(p, ctx) {
   const boot = await ctx.bootstrap();
+  const pay = await paySection(ctx);
   const code = getVendor();
-  if (!code) return vendorFormHtml(boot, '');
+  if (!code) return vendorFormHtml(boot, '') + pay;
   try {
     const data = await api('GET', `/vendors/${encodeURIComponent(code)}`);
-    return vendorCardHtml(data.vendor, boot);
+    return vendorCardHtml(data.vendor, boot) + pay;
   } catch (err) {
     if (err.status === 404) {
       clearVendor();
-      return vendorFormHtml(boot, 'That vendor code is not recognised. Register below.');
+      return vendorFormHtml(boot, 'That vendor code is not recognised. Register below.') + pay;
     }
     throw err;
   }
@@ -800,6 +863,7 @@ function vendorCardHtml(v, boot) {
 
 export function mountVendors(root, p, ctx) {
   const code = getVendor();
+  mountPay(root, ctx.signal);
   bind(root, ctx.signal, {
     submit: {
       vendor: async (form) => {

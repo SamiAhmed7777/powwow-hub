@@ -85,9 +85,13 @@ export function qrSvg(text, size = 200) {
   return svg;
 }
 
-// Fill every <div data-qr="..."> placeholder in a rendered view.
+// Fill every <div data-qr="..."> placeholder in a rendered view. The root
+// itself counts when it carries the attribute, so a view can redraw one box by
+// handing mountQr that box rather than its whole page.
 export function mountQr(root) {
-  for (const slot of root.querySelectorAll('[data-qr]')) {
+  const slots = root.querySelectorAll('[data-qr]');
+  const all = root.matches && root.matches('[data-qr]') ? [root, ...slots] : slots;
+  for (const slot of all) {
     slot.textContent = '';
     try {
       slot.appendChild(qrSvg(slot.dataset.qr, Number(slot.dataset.qrSize) || 200));

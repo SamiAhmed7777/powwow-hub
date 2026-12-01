@@ -145,13 +145,16 @@ need it.
 python3 -m unittest discover -s tests
 ```
 
-193 tests on Python 3.12 and 3.14: core rules, every API route including the
+300 tests on Python 3.12 and 3.14: core rules, every API route including the
 permission boundaries (and databases written before the vendors table and
 before drum groups existed, which must gain them without losing a row), the
 real HTTP socket
 server, the production entry point (`serve.py` started as a subprocess,
 including one whole event over real HTTP: setup, registration, check-in,
 points, royalty, campsite and vendor lifecycle, PIN change, sign-out), the
+payment methods and the exact string each QR code encodes
+(`tests/test_payments.py`, `tests/test_payment_api.py`,
+`tests/test_payment_ui.py`), the
 front-end sources (`tests/test_frontend.py`: routes, the QR grammar shared
 with the server, labels, no inline style or handler, the phone-width rules),
 the build fingerprint (`tests/test_build.py`), a WCAG contrast audit of

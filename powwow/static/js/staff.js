@@ -6,6 +6,7 @@ import {
   esc, field, formValues, validTz, fmtDay, fmtDayShort, fmtTime, fmtStamp, fmtClock,
   ordinal, statusChip, CAMP_STATUS, UNITS, VENDOR_STATUS, VENDOR_TYPES, DRUM_GROUP_STATUS, AUDIT_LABEL, alertBox, errorHtml,
   emptyBox, toast, busy, confirmAction, showFormError, clearFormError, bind, ledgerRows, debounce,
+  PAYMENT_METHODS, paymentName,
 } from './ui.js';
 import { createScanner, canScan, cameraMessage, dancerPayload, vendorPayload, drumGroupPayload, parseQr } from './qr.js';
 import { categorySelect, vendorFields, vendorBody, drumGroupFields, drumGroupBody } from './public.js';
@@ -20,6 +21,7 @@ const NAV = [
   ['staffdrums', 'Drum groups'],
   ['staffschedule', 'Schedule'],
   ['staffcategories', 'Categories'],
+  ['staffpayments', 'Payments'],
   ['staffsettings', 'Settings'],
 ];
 
@@ -1888,6 +1890,82 @@ export function mountCategories(root, p, ctx) {
     submit: {
       'category-add': (form) => save('/staff/categories', 'POST', categoryBody(formValues(form)), form),
       'category-form': (form) => save(`/staff/categories/${form.dataset.id}`, 'PATCH', categoryBody(formValues(form)), form),
+    },
+  });
+}
+
+// -------------------------------------------------------------- payments ---- //
+
+// What this powwow accepts, and where it goes. A handle is checked by the
+// server the way its network checks it (Base58Check, Bech32/Bech32m, an EVM
+// address), so a mistyped address is refused here rather than encoded into a
+// code a payer would scan. Nothing on this page writes an address of its own:
+// every value comes from the form and is stored on the event.
+function paymentRows(rows) {
+  if (!rows.length) return '<li class="muted">No ways to pay yet.</li>';
+  return rows
+    .map(
+      (m) => `<li>
+      <div class="row">
+        <div><strong>${esc(paymentName(m.method))}</strong>${m.enabled ? '' : ' <span class="chip">Hidden</span>'}<div class="muted small mono">${esc(m.handle)}${m.amount ? ' · ' + esc(m.amount) : ''}${m.label ? ' · ' + esc(m.label) : ''}</div></div>
+        <span class="col right"><button class="btn btn-sm btn-danger" type="button" data-action="payment-remove" data-method="${esc(m.method)}">Remove</button></span>
+      </div>
+    </li>`
+    )
+    .join('');
+}
+
+export async function renderPayments(p, ctx) {
+  const rows = await api('GET', '/staff/payment-methods', undefined, { staff: true });
+  return `
+  ${staffNav('staffpayments')}
+  <h1>Payment methods</h1>
+  <p class="lead">What dancers, campers and vendors can pay with. Each method shows as a QR code on the registration pages.</p>
+  <section class="card">
+    <h2>Add or replace a method</h2>
+    <form class="form" data-form="payment">
+      ${field('Method', `<select name="method">${PAYMENT_METHODS.map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select>`)}
+      ${field('Handle or address', '<input name="handle" required maxlength="120" autocomplete="off" spellcheck="false" class="mono" placeholder="Address, cashtag or username">', 'Where a payer sends. It is checked the way its network checks it.')}
+      ${field('Label (optional)', '<input name="label" maxlength="80" placeholder="e.g. Vendor fees 2026">', 'A note the payer reads beside the code.')}
+      ${field('Amount (optional)', '<input name="amount" inputmode="decimal" maxlength="24" placeholder="e.g. 25 or 12.50">', 'Blank lets the payer type the amount in their own wallet.')}
+      <label class="check"><input type="checkbox" name="enabled" value="1" checked> Show this method to payers</label>
+      <button class="btn btn-primary" type="submit">Save payment method</button>
+    </form>
+  </section>
+  <section class="card">
+    <h2>Accepted now</h2>
+    <ul class="list">${paymentRows(rows)}</ul>
+  </section>`;
+}
+
+export function mountPayments(root, p, ctx) {
+  bind(root, ctx.signal, {
+    submit: {
+      payment: async (form) => {
+        clearFormError(form);
+        const v = formValues(form);
+        const body = { method: v.method, handle: v.handle, label: v.label || '', amount: v.amount || '', enabled: v.enabled === '1' };
+        try {
+          await busy(form.querySelector('[type=submit]'), () => api('POST', '/staff/payment-methods', body, { staff: true }));
+          toast('Saved ' + paymentName(body.method) + '.', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          showFormError(form, err);
+        }
+      },
+    },
+    click: {
+      'payment-remove': async (btn) => {
+        const method = btn.dataset.method;
+        if (!confirmAction('Remove ' + paymentName(method) + '?')) return;
+        try {
+          await busy(btn, () => api('DELETE', '/staff/payment-methods/' + encodeURIComponent(method), undefined, { staff: true }));
+          toast('Removed ' + paymentName(method) + '.', 'ok');
+          ctx.refresh();
+        } catch (err) {
+          toast(err.message, 'danger');
+        }
+      },
     },
   });
 }

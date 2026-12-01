@@ -29,6 +29,7 @@ const ROUTES = {
   staffdrum: { title: 'Drum group record', tab: 'staffcheckin', staff: true, render: staff.renderDrum, mount: staff.mountDrum },
   staffschedule: { title: 'Schedule', tab: 'staffcheckin', staff: true, render: staff.renderScheduleAdmin, mount: staff.mountScheduleAdmin },
   staffcategories: { title: 'Categories', tab: 'staffcheckin', staff: true, render: staff.renderCategories, mount: staff.mountCategories },
+  staffpayments: { title: 'Payment methods', tab: 'staffcheckin', staff: true, render: staff.renderPayments, mount: staff.mountPayments },
   staffsettings: { title: 'Settings', tab: 'staffcheckin', staff: true, render: staff.renderSettings, mount: staff.mountSettings },
 };
 
